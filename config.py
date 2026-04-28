@@ -5,7 +5,7 @@ TOKEN = os.getenv("POKER_BOT_TOKEN", "***REMOVED***")
 
 # Вставь сюда свой ID (или несколько через запятую) для админ-прав
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("POKER_ADMIN_IDS", "5491969475").split(",") if x.strip()]
-SUPPORT_USERNAME = os.getenv("desperadosm", "")
+SUPPORT_USERNAME = os.getenv("POKER_SUPPORT_USERNAME", "golovorezsm")
 
 # Kaspi Pay configuration
 KASPI_CARD = os.getenv("KASPI_CARD", "***REMOVED***")  # Номер карты для переводов Kaspi
