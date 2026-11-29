@@ -6,9 +6,10 @@ import asyncio
 import logging
 import os
 import sqlite3
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterable, List, Optional
+from typing import Any
 
 import aiosqlite
 
@@ -20,10 +21,10 @@ log = logging.getLogger(__name__)
 class Database:
     def __init__(self, path: str | Path):
         self.path = str(path)
-        self._conn: Optional[aiosqlite.Connection] = None
+        self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
 
-    async def connect(self) -> "Database":
+    async def connect(self) -> Database:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(self.path, isolation_level=None)
@@ -62,12 +63,12 @@ class Database:
             else:
                 await conn.execute("COMMIT")
 
-    async def fetchone(self, sql: str, params: Iterable[Any] = ()) -> Optional[dict]:
+    async def fetchone(self, sql: str, params: Iterable[Any] = ()) -> dict | None:
         async with self.conn.execute(sql, tuple(params)) as cur:
             row = await cur.fetchone()
         return dict(row) if row else None
 
-    async def fetchall(self, sql: str, params: Iterable[Any] = ()) -> List[dict]:
+    async def fetchall(self, sql: str, params: Iterable[Any] = ()) -> list[dict]:
         async with self.conn.execute(sql, tuple(params)) as cur:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
@@ -82,7 +83,8 @@ def backup_database(src: str | Path, dest: str | Path) -> Path:
     """Consistent online backup using SQLite's backup API (safe with WAL)."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(src)) as source, sqlite3.connect(str(dest)) as target:
+    # sqlite3's own context manager only commits; closing() really releases the files.
+    with closing(sqlite3.connect(str(src))) as source, closing(sqlite3.connect(str(dest))) as target:
         source.backup(target)
         ok = target.execute("PRAGMA integrity_check").fetchone()[0]
     if ok != "ok":
@@ -92,7 +94,7 @@ def backup_database(src: str | Path, dest: str | Path) -> Path:
 
 def restore_database(backup: str | Path, dest: str | Path) -> Path:
     """Restore ``backup`` over ``dest`` (the bot must be stopped)."""
-    with sqlite3.connect(str(backup)) as check:
+    with closing(sqlite3.connect(str(backup))) as check:
         ok = check.execute("PRAGMA integrity_check").fetchone()[0]
     if ok != "ok":
         raise RuntimeError(f"backup is corrupt: {ok}")
@@ -100,7 +102,7 @@ def restore_database(backup: str | Path, dest: str | Path) -> Path:
     tmp = dest.with_name(dest.name + ".restore-tmp")
     if tmp.exists():
         tmp.unlink()
-    with sqlite3.connect(str(backup)) as source, sqlite3.connect(str(tmp)) as target:
+    with closing(sqlite3.connect(str(backup))) as source, closing(sqlite3.connect(str(tmp))) as target:
         source.backup(target)
     for suffix in ("-wal", "-shm"):
         side = Path(str(dest) + suffix)

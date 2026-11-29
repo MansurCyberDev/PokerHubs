@@ -115,7 +115,11 @@ async def test_ten_consecutive_hands_without_new_lobby(manager, store, notifier)
         if session.engine.seats[session.engine.button].user_id not in buttons_seen[-1:]:
             buttons_seen.append(session.engine.seats[session.engine.button].user_id)
         uid = _current(session)
-        await _do(manager, uid, _press(notifier, uid, prefer=["c", "k"] if rng.random() < 0.8 else None, rng=rng))
+        # mostly check/call, sometimes the smallest raise or a fold; never all-in, so nobody
+        # busts and the session really plays 10 hands whatever the (truly random) deck is
+        roll = rng.random()
+        prefer = ["c", "k"] if roll < 0.75 else (["r", "c", "k"] if roll < 0.9 else ["f", "k"])
+        await _do(manager, uid, _press(notifier, uid, prefer=prefer, rng=rng))
         await settle(manager)
         if session.hand_no == 11:
             break
@@ -124,12 +128,13 @@ async def test_ten_consecutive_hands_without_new_lobby(manager, store, notifier)
     assert await store.db.scalar("SELECT COUNT(*) FROM poker_tables") == 1  # one lobby for the whole session
     assert await store.db.scalar("SELECT COUNT(DISTINCT hand_id) FROM hand_history") == complete
     assert await total_chips(store, uids) == before
+    assert (await store.chip_audit())["ok"]
     assert len(set(buttons_seen)) >= 2  # dealer button rotates
 
 
 async def test_split_pot_end_to_end_keeps_balances(manager, store, notifier, monkeypatch):
-    from tests.helpers import stacked_deck
     import pokerhubs.services.tables as tables_mod
+    from tests.helpers import stacked_deck
 
     real = tables_mod.HandEngine
 
@@ -209,7 +214,7 @@ async def test_leave_mid_hand_folds_and_cashes_out_after_hand(manager, store, no
 
 
 async def test_leave_in_lobby_returns_buyin(manager, store):
-    session = await _seat(manager, store, [1, 2])
+    await _seat(manager, store, [1, 2])
     assert await manager.leave(2) == "now"
     assert (await store.get_player(2))["current_balance"] == 1000
     with pytest.raises(UserError):

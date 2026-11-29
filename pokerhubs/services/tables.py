@@ -14,8 +14,9 @@ import html
 import logging
 import secrets
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any
 
 from ..config import Settings
 from ..core.cards import format_cards
@@ -56,7 +57,7 @@ class SeatInfo:
     card_skin: str = DEFAULT_CARD_SKIN
     table_skin: str = DEFAULT_TABLE_SKIN
     leaving: bool = False
-    prompt_msg: Optional[int] = None
+    prompt_msg: int | None = None
 
 
 @dataclass
@@ -71,54 +72,61 @@ class TableSession:
     max_buyin: int
     max_seats: int
     status: str = "lobby"  # lobby | running | closed
-    seats: Dict[int, SeatInfo] = field(default_factory=dict)
-    engine: Optional[HandEngine] = None
-    hand_id: Optional[str] = None
+    seats: dict[int, SeatInfo] = field(default_factory=dict)
+    engine: HandEngine | None = None
+    hand_id: str | None = None
     hand_no: int = 0
     seq: int = 0
-    button_user: Optional[int] = None
-    lobby_msg: Optional[int] = None
-    log_msg: Optional[int] = None
-    log_lines: List[str] = field(default_factory=list)
+    button_user: int | None = None
+    lobby_msg: int | None = None
+    log_msg: int | None = None
+    log_lines: list[str] = field(default_factory=list)
     confirming: bool = False
     last_street: Street = Street.PREFLOP
-    custom_amount_user: Optional[int] = None
+    custom_amount_user: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    timer: Optional[asyncio.Task] = None
-    next_hand_task: Optional[asyncio.Task] = None
-    idle_task: Optional[asyncio.Task] = None
+    timer: asyncio.Task | None = None
+    next_hand_task: asyncio.Task | None = None
+    idle_task: asyncio.Task | None = None
+
+    @property
+    def eng(self) -> HandEngine:
+        """The running hand's engine; only valid while a hand exists."""
+        if self.engine is None:
+            raise RuntimeError("no hand in progress")
+        return self.engine
 
     @property
     def in_hand(self) -> bool:
         return self.engine is not None and not self.engine.finished
 
-    def ordered_seats(self) -> List[SeatInfo]:
+    def ordered_seats(self) -> list[SeatInfo]:
         return sorted(self.seats.values(), key=lambda s: s.seat_no)
 
 
 class TableManager:
     def __init__(self, store: Store, notifier: Notifier, settings: Settings, bot_username: str = "",
-                 render: Optional[Callable[..., Awaitable[Optional[bytes]]]] = None):
+                 render: Callable[..., Awaitable[bytes | None]] | None = None):
         self.store = store
         self.notify = notifier
         self.settings = settings
         self.bot_username = bot_username
         self.render = render  # async (kind, **kwargs) -> bytes | None
-        self.sessions: Dict[int, TableSession] = {}
-        self.by_chat: Dict[int, int] = {}
-        self.by_user: Dict[int, int] = {}
+        self.sessions: dict[int, TableSession] = {}
+        self.by_chat: dict[int, int] = {}
+        self.by_user: dict[int, int] = {}
 
     # ================================================================ lookup
-    def session_for_chat(self, chat_id: int) -> Optional[TableSession]:
+    def session_for_chat(self, chat_id: int) -> TableSession | None:
         tid = self.by_chat.get(chat_id)
         return self.sessions.get(tid) if tid else None
 
-    def session_for_user(self, user_id: int) -> Optional[TableSession]:
+    def session_for_user(self, user_id: int) -> TableSession | None:
         tid = self.by_user.get(user_id)
         return self.sessions.get(tid) if tid else None
 
     # ============================================================ lifecycle
-    async def recover(self) -> List[dict]:
+    async def recover(self) -> list[dict]:
         """Called on startup: close tables interrupted by a restart and refund."""
         recovered = await self.store.recover_after_restart()
         for item in recovered:
@@ -215,12 +223,12 @@ class TableManager:
             seat = session.seats.get(user_id)
             if seat is None:
                 raise UserError("table.not_seated")
-            if session.in_hand and any(s.user_id == user_id for s in session.engine.seats):
-                eng_seat = session.engine.seats[session.engine.seat_of(user_id)]
+            if session.in_hand and any(s.user_id == user_id for s in session.eng.seats):
+                eng_seat = session.eng.seats[session.eng.seat_of(user_id)]
                 seat.leaving = True
                 if not eng_seat.folded and not eng_seat.all_in:
-                    was_current = session.engine.current == session.engine.seat_of(user_id)
-                    session.engine.force_fold(user_id)
+                    was_current = session.eng.current == session.eng.seat_of(user_id)
+                    session.eng.force_fold(user_id)
                     await self._after_action(session, user_id, Action.FOLD, 0, auto=False, forced=not was_current)
                 return "after_hand"
             await self._stand_up(session, seat, "table.left")
@@ -349,7 +357,7 @@ class TableManager:
         await self.notify.send(session.chat_id, "\n".join(lines))
 
     # ================================================================ hands
-    def _eligible(self, session: TableSession) -> List[SeatInfo]:
+    def _eligible(self, session: TableSession) -> list[SeatInfo]:
         return [s for s in session.ordered_seats() if s.stack > 0 and not s.leaving]
 
     def _schedule_next_hand(self, session: TableSession) -> None:
@@ -391,7 +399,7 @@ class TableManager:
         session.last_street = Street.PREFLOP
         await self.store.start_hand(session.hand_id, session.table_id, session.hand_no,
                                     [{"user_id": p.user_id, "seat_id": p.seat_id, "stack": p.stack} for p in players])
-        eng = session.engine
+        eng = session.eng
         sb_name, bb_name = eng.seats[eng.sb_index].name, eng.seats[eng.bb_index].name
         session.log_lines.append(t(session.lang, "hand.started", no=session.hand_no, button=esc(players[button].name),
                                    sb=esc(sb_name), bb=esc(bb_name), small=session.small_blind, big=session.big_blind))
@@ -402,7 +410,7 @@ class TableManager:
         await self._prompt(session)
 
     async def _send_hole_cards(self, session: TableSession, seat: SeatInfo) -> None:
-        eng = session.engine
+        eng = session.eng
         hole = eng.seats[eng.seat_of(seat.user_id)].hole
         caption = t(seat.lang, "hand.your_cards", no=session.hand_no, cards=format_cards(hole), stack=seat.stack)
         image = await self._render("hand", cards=hole, card_skin=seat.card_skin, table_skin=seat.table_skin)
@@ -410,7 +418,7 @@ class TableManager:
         if sent is None:
             await self.notify.send(seat.user_id, caption)
 
-    async def _render(self, kind: str, **kwargs: Any) -> Optional[bytes]:
+    async def _render(self, kind: str, **kwargs: Any) -> bytes | None:
         if self.render is None or not self.settings.render_images:
             return None
         try:
@@ -419,8 +427,8 @@ class TableManager:
             log.exception("render failed")
             return None
 
-    async def _send_group_table(self, session: TableSession, caption: str, reveal: Optional[set] = None) -> None:
-        eng = session.engine
+    async def _send_group_table(self, session: TableSession, caption: str, reveal: set | None = None) -> None:
+        eng = session.eng
         seats = []
         for i, s in enumerate(eng.seats):
             shown = s.hole if reveal and s.user_id in reveal else None
@@ -437,7 +445,7 @@ class TableManager:
 
     # ---------------------------------------------------------- turn prompt
     def _action_buttons(self, session: TableSession, seat: SeatInfo) -> Buttons:
-        eng = session.engine
+        eng = session.eng
         i = eng.seat_of(seat.user_id)
         legal = eng.legal(i)
         base = f"g:{session.table_id}:{session.hand_no}:{session.seq}"
@@ -449,7 +457,7 @@ class TableManager:
             row1.append((t(lang, "btn.check"), f"{base}:k"))
         if Action.CALL in legal.actions:
             row1.append((t(lang, "btn.call", amount=legal.to_call), f"{base}:c"))
-        rows: List[List[tuple]] = [row1]
+        rows: list[list[tuple]] = [row1]
         if legal.max_raise_to:
             verb = "btn.bet" if Action.BET in legal.actions else "btn.raise"
             pot_after_call = eng.pot + legal.to_call
@@ -465,7 +473,7 @@ class TableManager:
         return rows
 
     def _turn_text(self, session: TableSession, seat: SeatInfo) -> str:
-        eng = session.engine
+        eng = session.eng
         i = eng.seat_of(seat.user_id)
         s = eng.seats[i]
         legal = eng.legal(i)
@@ -480,13 +488,13 @@ class TableManager:
         return "\n".join(lines)
 
     async def _prompt(self, session: TableSession) -> None:
-        eng = session.engine
+        eng = session.eng
         if eng is None:
             return
         if eng.finished:
             await self._finish_hand(session)
             return
-        actor = eng.seats[eng.current]
+        actor = eng.seats[eng.turn]
         seat = session.seats.get(actor.user_id)
         if seat is None:  # should not happen: seat left without folding
             eng.force_fold(actor.user_id)
@@ -511,13 +519,13 @@ class TableManager:
                     session.timer = None
                 if session.status != "running" or session.hand_no != hand_no or session.seq != seq or not session.in_hand:
                     return
-                uid = session.engine.seats[session.engine.current].user_id
-                action = session.engine.timeout()
+                uid = session.eng.seats[session.eng.turn].user_id
+                action = session.eng.timeout()
                 await self._after_action(session, uid, action, 0, auto=True)
 
         session.timer = asyncio.create_task(expire())
 
-    async def _clear_prompt(self, session: TableSession, seat: SeatInfo, note: Optional[str] = None) -> None:
+    async def _clear_prompt(self, session: TableSession, seat: SeatInfo, note: str | None = None) -> None:
         if seat.prompt_msg:
             if note:
                 await self.notify.edit(seat.user_id, seat.prompt_msg, note)
@@ -533,7 +541,7 @@ class TableManager:
             session.log_msg = await self.notify.send(session.chat_id, text)
 
     # ------------------------------------------------------------ actions
-    async def act(self, user_id: int, table_id: int, hand_no: int, seq: int, code: str, amount: int = 0) -> Optional[str]:
+    async def act(self, user_id: int, table_id: int, hand_no: int, seq: int, code: str, amount: int = 0) -> str | None:
         """Handle an action button. Returns an info key for the callback answer."""
         session = self.sessions.get(table_id)
         if session is None or session.status == "closed":
@@ -541,18 +549,18 @@ class TableManager:
         async with session.lock:
             if not session.in_hand or session.hand_no != hand_no or session.seq != seq:
                 raise UserError("error.outdated")
-            eng = session.engine
-            if eng.seats[eng.current].user_id != user_id:
+            eng = session.eng
+            if eng.seats[eng.turn].user_id != user_id:
                 raise UserError("turn.not_yours")
             seat = session.seats[user_id]
             if code == "x":
                 session.custom_amount_user = user_id
-                legal = eng.legal(eng.current)
+                legal = eng.legal(eng.turn)
                 await self.notify.send(user_id, t(seat.lang, "turn.custom_prompt", min=legal.min_raise_to, max=legal.max_raise_to))
                 return "turn.custom_hint"
             mapping = {"f": Action.FOLD, "k": Action.CHECK, "c": Action.CALL, "a": Action.ALL_IN}
             if code == "r":
-                action = Action.BET if Action.BET in eng.legal(eng.current).actions else Action.RAISE
+                action = Action.BET if Action.BET in eng.legal(eng.turn).actions else Action.RAISE
             elif code in mapping:
                 action = mapping[code]
             else:
@@ -572,11 +580,11 @@ class TableManager:
         async with session.lock:
             if session.custom_amount_user != user_id or not session.in_hand:
                 return False
-            eng = session.engine
-            if eng.seats[eng.current].user_id != user_id:
+            eng = session.eng
+            if eng.seats[eng.turn].user_id != user_id:
                 session.custom_amount_user = None
                 return False
-            legal = eng.legal(eng.current)
+            legal = eng.legal(eng.turn)
             seat = session.seats[user_id]
             if not legal.max_raise_to:
                 session.custom_amount_user = None
@@ -590,7 +598,7 @@ class TableManager:
             return True
 
     def _describe(self, session: TableSession, user_id: int) -> str:
-        last = [a for a in session.engine.actions if a["user_id"] == user_id][-1]
+        last = [a for a in session.eng.actions if a["user_id"] == user_id][-1]
         key = f"act.{last['action']}"
         return t(session.lang, key, amount=last["amount"])
 
@@ -601,7 +609,7 @@ class TableManager:
         session.timer = None
         session.seq += 1
         session.custom_amount_user = None
-        eng = session.engine
+        eng = session.eng
         seat = session.seats.get(user_id)
         what = self._describe(session, user_id)
         prefix = t(session.lang, "act.auto_prefix") if auto else ""
@@ -628,7 +636,7 @@ class TableManager:
 
     # ------------------------------------------------------------- results
     async def _finish_hand(self, session: TableSession) -> None:
-        eng = session.engine
+        eng = session.eng
         result = eng.result
         assert result is not None
         if session.timer and session.timer is not asyncio.current_task():
@@ -641,6 +649,7 @@ class TableManager:
             "actions": result.actions,
         }
         try:
+            assert session.hand_id is not None
             applied = await self.store.complete_hand(session.hand_id, session.table_id, session.chat_id, seat_ids,
                                                      result.seats, summary, session.button_user)
         except StoreError:
@@ -658,7 +667,7 @@ class TableManager:
         lines = [t(lang, "result.title", no=session.hand_no)]
         if result.ended_by == "showdown":
             for r in result.seats:
-                if not r.folded:
+                if not r.folded and r.hand is not None:
                     lines.append(t(lang, "result.shown", name=esc(r.name), cards=format_cards(r.hole),
                                    hand=t(lang, r.hand.name_key)))
             lines.append(t(lang, "result.board", board=format_cards(result.board)))
@@ -734,6 +743,16 @@ class TableManager:
             return
         session.lobby_msg = await self.notify.send(session.chat_id, text, buttons)
 
+    async def repost_lobby(self, table_id: int) -> None:
+        """/table in the group: send the lobby again at the bottom of the chat."""
+        session = self._session_or_error(table_id)
+        async with session.lock:
+            old = session.lobby_msg
+            session.lobby_msg = await self.notify.send(session.chat_id, self._lobby_text(session),
+                                                       self._lobby_buttons(session))
+            if old:
+                await self.notify.edit(session.chat_id, old, t(session.lang, "table.lobby_moved"))
+
     async def show_state(self, user_id: int) -> bool:
         """/table in DM: re-send the player's cards and, on their turn, fresh buttons."""
         session = self.session_for_user(user_id)
@@ -741,11 +760,11 @@ class TableManager:
             return False
         async with session.lock:
             seat = session.seats[user_id]
-            if not session.in_hand or user_id not in [s.user_id for s in session.engine.seats]:
+            if not session.in_hand or user_id not in [s.user_id for s in session.eng.seats]:
                 await self.notify.send(user_id, t(seat.lang, "table.state_waiting", stack=seat.stack))
                 return True
-            eng = session.engine
-            if eng.seats[eng.current].user_id == user_id:
+            eng = session.eng
+            if eng.seats[eng.turn].user_id == user_id:
                 await self._clear_prompt(session, seat)
                 seat.prompt_msg = await self.notify.send(user_id, self._turn_text(session, seat), self._action_buttons(session, seat))
             else:

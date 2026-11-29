@@ -7,10 +7,10 @@ card images are cached, so a table render only composites pre-scaled sprites.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -23,7 +23,7 @@ _RESAMPLE = Image.Resampling.LANCZOS
 WIDTH, HEIGHT = 1600, 900
 
 
-def _hex(color: str) -> Tuple[int, int, int]:
+def _hex(color: str) -> tuple[int, int, int]:
     color = color.lstrip("#")
     return int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
 
@@ -50,7 +50,7 @@ def _sprite(path: str, height: int) -> Image.Image:
     return img.resize((max(1, int(img.width * scale)), height), _RESAMPLE)
 
 
-def _card_sprite(card: Optional[Card], skin: str, height: int) -> Image.Image:
+def _card_sprite(card: Card | None, skin: str, height: int) -> Image.Image:
     return _sprite(str(card_path(card, skin) if card else back_path()), height)
 
 
@@ -96,7 +96,7 @@ def _felt(table_skin: str) -> Image.Image:
     return canvas
 
 
-def _seat_points(count: int) -> List[Tuple[int, int]]:
+def _seat_points(count: int) -> list[tuple[int, int]]:
     w, h = WIDTH, HEIGHT
     layouts = {
         2: [(0.50, 0.78), (0.50, 0.18)],
@@ -128,7 +128,7 @@ def render_table(seats: Sequence[dict], board: Sequence[Card], card_skin: str = 
             canvas.alpha_composite(img, (cx - img.width // 2, slot_y - img.height // 2))
 
     name_font, small_font = _font(24), _font(20)
-    for seat, (cx, cy) in zip(seats, _seat_points(len(seats))):
+    for seat, (cx, cy) in zip(seats, _seat_points(len(seats)), strict=True):
         cards = list(seat.get("cards") or [None, None])[:2]
         sprites = [_card_sprite(c, card_skin, 118) for c in cards]
         if seat.get("folded"):

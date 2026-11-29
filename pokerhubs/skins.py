@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-CARD_SKINS = {
+from typing import Any
+
+CARD_SKINS: dict[str, dict[str, Any]] = {
     "classic": {"name": {"ru": "🃏 Классическая", "en": "🃏 Classic"}, "price": 0, "folder": "Bordered"},
     "ornate": {"name": {"ru": "🪄 Орнамент", "en": "🪄 Ornamental"}, "price": 150, "folder": "Ornamental"},
 }
 DEFAULT_CARD_SKIN = "classic"
 
-TABLE_SKINS = {
+TABLE_SKINS: dict[str, dict[str, Any]] = {
     "classic": {"name": {"ru": "🟢 Классический", "en": "🟢 Classic"}, "price": 0, "color": "#2d5a27", "border_style": "wood"},
     "red": {"name": {"ru": "🔴 Красный", "en": "🔴 Red"}, "price": 100, "color": "#8b0000", "border_style": "wood"},
     "blue": {"name": {"ru": "🔵 Синий", "en": "🔵 Blue"}, "price": 150, "color": "#1e3a5f", "border_style": "wood"},

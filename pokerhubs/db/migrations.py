@@ -8,7 +8,8 @@ converge on the same starting point. Later versions never drop user data.
 from __future__ import annotations
 
 import logging
-from typing import Awaitable, Callable, List
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 
 import aiosqlite
 
@@ -30,7 +31,7 @@ async def _columns(conn: aiosqlite.Connection, table: str) -> set[str]:
 
 
 async def _v1_legacy(conn: aiosqlite.Connection) -> None:
-    await _script(conn, 
+    await _script(conn,
         """
         CREATE TABLE IF NOT EXISTS players (
             user_id INTEGER PRIMARY KEY,
@@ -92,7 +93,7 @@ async def _v1_legacy(conn: aiosqlite.Connection) -> None:
 
 async def _v2_beta(conn: aiosqlite.Connection) -> None:
     # Rebuild players with integrity constraints and without luck_multiplier.
-    await _script(conn, 
+    await _script(conn,
         """
         CREATE TABLE players_v2 (
             user_id INTEGER PRIMARY KEY,
@@ -131,7 +132,7 @@ async def _v2_beta(conn: aiosqlite.Connection) -> None:
     for col, definition in [("hand_id", "TEXT"), ("table_id", "INTEGER")]:
         if col not in hh:
             await conn.execute(f"ALTER TABLE hand_history ADD COLUMN {col} {definition}")
-    await _script(conn, 
+    await _script(conn,
         """
         CREATE UNIQUE INDEX IF NOT EXISTS ux_hand_history_hand_user ON hand_history (hand_id, user_id)
             WHERE hand_id IS NOT NULL;
@@ -218,13 +219,31 @@ async def _v2_beta(conn: aiosqlite.Connection) -> None:
     )
 
 
-MIGRATIONS: List[Migration] = [_v1_legacy, _v2_beta]
+async def _v3_opening_balances(conn: aiosqlite.Connection) -> None:
+    """Record every existing balance as an opening ledger entry.
+
+    From here on ``balance == SUM(ledger.delta)`` holds for every player and
+    currency, which is what the chip audit checks.
+    """
+    now = datetime.now(UTC).isoformat()
+    for currency, column in (("chips", "current_balance"), ("gold", "gold")):
+        await conn.execute(
+            f"INSERT OR IGNORE INTO ledger (user_id, currency, delta, balance_after, kind, ref, created_at)"
+            f" SELECT p.user_id, ?, p.{column} - COALESCE((SELECT SUM(delta) FROM ledger l"
+            f"   WHERE l.user_id = p.user_id AND l.currency = ?), 0), p.{column}, 'opening', 'v3', ?"
+            f" FROM players p",
+            (currency, currency, now),
+        )
+
+
+MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances]
 LATEST_VERSION = len(MIGRATIONS)
 
 
 async def migrate(conn: aiosqlite.Connection) -> int:
     async with conn.execute("PRAGMA user_version") as cur:
-        version = (await cur.fetchone())[0]
+        row = await cur.fetchone()
+    version = int(row[0]) if row else 0
     if version > LATEST_VERSION:
         raise RuntimeError(f"database schema v{version} is newer than this code (v{LATEST_VERSION})")
     for target in range(version + 1, LATEST_VERSION + 1):

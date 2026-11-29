@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Protocol, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Protocol
 
-Button = Tuple[str, str]  # (label, callback_data) or (label, "url:https://...")
+Button = tuple[str, str]  # (label, callback_data) or (label, "url:https://...")
 Buttons = Sequence[Sequence[Button]]
 
 
 class Notifier(Protocol):
-    async def send(self, chat_id: int, text: str, buttons: Optional[Buttons] = None) -> Optional[int]:
+    async def send(self, chat_id: int, text: str, buttons: Buttons | None = None) -> int | None:
         """Send an HTML message; returns message id, or None if the chat is unreachable."""
 
-    async def edit(self, chat_id: int, message_id: int, text: str, buttons: Optional[Buttons] = None) -> bool: ...
+    async def edit(self, chat_id: int, message_id: int, text: str, buttons: Buttons | None = None) -> bool: ...
 
     async def send_photo(self, chat_id: int, image: bytes, caption: str = "",
-                         buttons: Optional[Buttons] = None) -> Optional[int]: ...
+                         buttons: Buttons | None = None) -> int | None: ...
 
     async def delete(self, chat_id: int, message_id: int) -> None: ...
 
@@ -23,8 +24,8 @@ class Notifier(Protocol):
 class RecordingNotifier:
     """In-memory notifier for tests and dry runs."""
 
-    def __init__(self, unreachable: Optional[set] = None):
-        self.messages: List[dict] = []
+    def __init__(self, unreachable: set | None = None):
+        self.messages: list[dict] = []
         self.unreachable = unreachable or set()
         self._next_id = 1
 
@@ -32,19 +33,19 @@ class RecordingNotifier:
         self._next_id += 1
         return self._next_id
 
-    async def send(self, chat_id: int, text: str, buttons: Optional[Buttons] = None) -> Optional[int]:
+    async def send(self, chat_id: int, text: str, buttons: Buttons | None = None) -> int | None:
         if chat_id in self.unreachable:
             return None
         mid = self._id()
         self.messages.append({"op": "send", "chat_id": chat_id, "id": mid, "text": text, "buttons": buttons})
         return mid
 
-    async def edit(self, chat_id: int, message_id: int, text: str, buttons: Optional[Buttons] = None) -> bool:
+    async def edit(self, chat_id: int, message_id: int, text: str, buttons: Buttons | None = None) -> bool:
         self.messages.append({"op": "edit", "chat_id": chat_id, "id": message_id, "text": text, "buttons": buttons})
         return True
 
     async def send_photo(self, chat_id: int, image: bytes, caption: str = "",
-                         buttons: Optional[Buttons] = None) -> Optional[int]:
+                         buttons: Buttons | None = None) -> int | None:
         if chat_id in self.unreachable:
             return None
         mid = self._id()
@@ -56,14 +57,14 @@ class RecordingNotifier:
         self.messages.append({"op": "delete", "chat_id": chat_id, "id": message_id})
 
     # helpers for assertions
-    def to(self, chat_id: int) -> List[dict]:
+    def to(self, chat_id: int) -> list[dict]:
         return [m for m in self.messages if m["chat_id"] == chat_id]
 
-    def last_buttons(self, chat_id: int) -> Optional[Buttons]:
+    def last_buttons(self, chat_id: int) -> Buttons | None:
         for m in reversed(self.messages):
             if m["chat_id"] == chat_id and m.get("buttons") and m["op"] in ("send", "photo", "edit"):
                 return m["buttons"]
         return None
 
-    def texts(self, chat_id: int) -> List[str]:
+    def texts(self, chat_id: int) -> list[str]:
         return [m.get("text", "") for m in self.to(chat_id) if m["op"] != "delete"]

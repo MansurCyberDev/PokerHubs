@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import aiosqlite
 
@@ -49,10 +50,10 @@ class NotFound(StoreError):
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
-def iso(dt: Optional[datetime] = None) -> str:
+def iso(dt: datetime | None = None) -> str:
     return (dt or utcnow()).isoformat(timespec="seconds")
 
 
@@ -90,7 +91,9 @@ class Store:
             if not exists:
                 raise NotFound(f"player {user_id}")
             raise InsufficientChips(f"user {user_id} cannot pay {-delta} {currency}")
-        balance = (await (await conn.execute(f"SELECT {column} FROM players WHERE user_id = ?", (user_id,))).fetchone())[0]
+        row = await (await conn.execute(f"SELECT {column} FROM players WHERE user_id = ?", (user_id,))).fetchone()
+        assert row is not None
+        balance = int(row[0])
         try:
             await conn.execute(
                 "INSERT INTO ledger (user_id, currency, delta, balance_after, kind, ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -101,14 +104,17 @@ class Store:
         return balance
 
     # =============================================================== players
-    async def ensure_player(self, user_id: int, username: Optional[str], first_name: Optional[str]) -> dict:
+    async def ensure_player(self, user_id: int, username: str | None, first_name: str | None) -> dict:
         row = await self.get_player(user_id)
         if row is None:
             async with self.db.tx() as conn:
-                await conn.execute(
-                    "INSERT OR IGNORE INTO players (user_id, username, first_name, current_balance, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (user_id, username or "", first_name or "", self.starting_balance, iso()),
+                cur = await conn.execute(
+                    "INSERT OR IGNORE INTO players (user_id, username, first_name, current_balance, gold, created_at)"
+                    " VALUES (?, ?, ?, 0, 0, ?)",
+                    (user_id, username or "", first_name or "", iso()),
                 )
+                if cur.rowcount == 1 and self.starting_balance:
+                    await self._wallet(conn, user_id, self.starting_balance, "signup", str(user_id))
         elif (username or "") != (row["username"] or "") or (first_name or "") != (row["first_name"] or ""):
             async with self.db.tx() as conn:
                 await conn.execute(
@@ -119,7 +125,7 @@ class Store:
         assert player is not None
         return player
 
-    async def get_player(self, user_id: int) -> Optional[dict]:
+    async def get_player(self, user_id: int) -> dict | None:
         return await self.db.fetchone("SELECT * FROM players WHERE user_id = ?", (user_id,))
 
     async def get_language(self, user_id: int) -> str:
@@ -132,7 +138,7 @@ class Store:
         async with self.db.tx() as conn:
             await conn.execute("UPDATE players SET language = ? WHERE user_id = ?", (lang, user_id))
 
-    async def find_player(self, query: str) -> List[dict]:
+    async def find_player(self, query: str) -> list[dict]:
         q = query.strip().lstrip("@")
         if q.isdigit():
             return await self.db.fetchall("SELECT * FROM players WHERE user_id = ?", (int(q),))
@@ -142,23 +148,23 @@ class Store:
             (like, like),
         )
 
-    async def list_players(self, offset: int = 0, limit: int = 20) -> List[dict]:
+    async def list_players(self, offset: int = 0, limit: int = 20) -> list[dict]:
         return await self.db.fetchall("SELECT * FROM players ORDER BY user_id LIMIT ? OFFSET ?", (limit, offset))
 
     async def count_players(self) -> int:
         return int(await self.db.scalar("SELECT COUNT(*) FROM players") or 0)
 
-    async def all_user_ids(self) -> List[int]:
+    async def all_user_ids(self) -> list[int]:
         return [r["user_id"] for r in await self.db.fetchall("SELECT user_id FROM players")]
 
-    async def leaderboard(self, limit: int = 10) -> List[dict]:
+    async def leaderboard(self, limit: int = 10) -> list[dict]:
         return await self.db.fetchall(
             "SELECT user_id, first_name, username, games_won, total_winnings FROM players ORDER BY total_winnings DESC, games_won DESC LIMIT ?",
             (limit,),
         )
 
     # ================================================================ bonus
-    async def claim_daily_bonus(self, user_id: int, now: Optional[datetime] = None) -> tuple[bool, int]:
+    async def claim_daily_bonus(self, user_id: int, now: datetime | None = None) -> tuple[bool, int]:
         """Fixed free chips once per 24 h. Returns (granted, amount_or_seconds_left)."""
         now = now or utcnow()
         cutoff = iso(now - timedelta(hours=24))
@@ -215,7 +221,8 @@ class Store:
         try:
             async with self.db.tx() as conn:
                 cur = await conn.execute(
-                    "INSERT INTO poker_tables (chat_id, creator_id, status, small_blind, big_blind, min_buyin, max_buyin, max_seats, language, created_at)"
+                    "INSERT INTO poker_tables (chat_id, creator_id, status, small_blind, big_blind, min_buyin, max_buyin,"
+                    " max_seats, language, created_at)"
                     " VALUES (?, ?, 'lobby', ?, ?, ?, ?, ?, ?, ?)",
                     (chat_id, creator_id, small_blind, big_blind, min_buyin, max_buyin, max_seats, language, iso()),
                 )
@@ -232,27 +239,27 @@ class Store:
                 (small_blind, big_blind, min_buyin, max_buyin, max_seats, table_id),
             )
 
-    async def get_table(self, table_id: int) -> Optional[dict]:
+    async def get_table(self, table_id: int) -> dict | None:
         return await self.db.fetchone("SELECT * FROM poker_tables WHERE id = ?", (table_id,))
 
-    async def open_table_for_chat(self, chat_id: int) -> Optional[dict]:
+    async def open_table_for_chat(self, chat_id: int) -> dict | None:
         return await self.db.fetchone("SELECT * FROM poker_tables WHERE chat_id = ? AND status != 'closed'", (chat_id,))
 
-    async def open_tables(self) -> List[dict]:
+    async def open_tables(self) -> list[dict]:
         return await self.db.fetchall("SELECT * FROM poker_tables WHERE status != 'closed' ORDER BY id")
 
     async def set_table_running(self, table_id: int) -> None:
         async with self.db.tx() as conn:
             await conn.execute("UPDATE poker_tables SET status = 'running' WHERE id = ? AND status = 'lobby'", (table_id,))
 
-    async def active_seats(self, table_id: int) -> List[SeatRow]:
+    async def active_seats(self, table_id: int) -> list[SeatRow]:
         rows = await self.db.fetchall(
             "SELECT id, table_id, user_id, seat_no, stack FROM seats WHERE table_id = ? AND status = 'active' ORDER BY seat_no",
             (table_id,),
         )
         return [SeatRow(**r) for r in rows]
 
-    async def seat_of_user(self, user_id: int) -> Optional[SeatRow]:
+    async def seat_of_user(self, user_id: int) -> SeatRow | None:
         r = await self.db.fetchone(
             "SELECT id, table_id, user_id, seat_no, stack FROM seats WHERE user_id = ? AND status = 'active'", (user_id,)
         )
@@ -306,9 +313,9 @@ class Store:
             await self._wallet(conn, user_id, stack, "cashout", f"seat:{seat_id}")
         return int(stack)
 
-    async def close_table(self, table_id: int, reason: str) -> Dict[int, int]:
+    async def close_table(self, table_id: int, reason: str) -> dict[int, int]:
         """Void any running hand, cash everybody out, close. Returns user -> chips returned."""
-        returned: Dict[int, int] = {}
+        returned: dict[int, int] = {}
         async with self.db.tx() as conn:
             await conn.execute(
                 "UPDATE hands SET status = 'voided', finished_at = ? WHERE table_id = ? AND status = 'in_progress'",
@@ -325,7 +332,7 @@ class Store:
             )
         return returned
 
-    async def recover_after_restart(self) -> List[dict]:
+    async def recover_after_restart(self) -> list[dict]:
         """Close every table left open by a crash or restart, refunding stacks."""
         out = []
         for table in await self.open_tables():
@@ -348,8 +355,8 @@ class Store:
             )
             return cur.rowcount == 1
 
-    async def complete_hand(self, hand_id: str, table_id: int, chat_id: int, seat_ids: Dict[int, int],
-                            results: Iterable[Any], summary: dict, button_user_id: Optional[int]) -> bool:
+    async def complete_hand(self, hand_id: str, table_id: int, chat_id: int, seat_ids: dict[int, int],
+                            results: Iterable[Any], summary: dict, button_user_id: int | None) -> bool:
         """Atomically apply a finished hand. Returns False if it was already applied.
 
         ``results`` are engine SeatResult objects; ``seat_ids`` maps user -> seat id.
@@ -400,12 +407,12 @@ class Store:
             )
         return True
 
-    async def recent_hands(self, user_id: int, limit: int = 10) -> List[dict]:
+    async def recent_hands(self, user_id: int, limit: int = 10) -> list[dict]:
         return await self.db.fetchall(
             "SELECT * FROM hand_history WHERE user_id = ? AND hand_id IS NOT NULL ORDER BY id DESC LIMIT ?", (user_id, limit)
         )
 
-    async def table_results(self, table_id: int) -> List[dict]:
+    async def table_results(self, table_id: int) -> list[dict]:
         return await self.db.fetchall(
             "SELECT s.user_id, p.first_name, s.buyin_total, COALESCE(s.cashout, s.stack) AS final"
             " FROM seats s JOIN players p ON p.user_id = s.user_id WHERE s.table_id = ? ORDER BY s.id",
@@ -448,7 +455,7 @@ class Store:
         async with self.db.tx() as conn:
             await self._admin_log(conn, admin_id, action, target, details)
 
-    async def recent_admin_log(self, limit: int = 20) -> List[dict]:
+    async def recent_admin_log(self, limit: int = 20) -> list[dict]:
         return await self.db.fetchall("SELECT * FROM admin_log ORDER BY id DESC LIMIT ?", (limit,))
 
     async def record_error(self, source: str, message: str) -> None:
@@ -458,7 +465,7 @@ class Store:
             )
             await conn.execute("DELETE FROM app_errors WHERE id <= (SELECT MAX(id) - 500 FROM app_errors)")
 
-    async def recent_errors(self, limit: int = 10) -> List[dict]:
+    async def recent_errors(self, limit: int = 10) -> list[dict]:
         return await self.db.fetchall("SELECT * FROM app_errors ORDER BY id DESC LIMIT ?", (limit,))
 
     async def stats(self) -> dict:
@@ -492,15 +499,15 @@ class Store:
             )
             return int(cur.lastrowid or 0)
 
-    async def pending_issues(self, limit: int = 20) -> List[dict]:
+    async def pending_issues(self, limit: int = 20) -> list[dict]:
         return await self.db.fetchall(
             "SELECT * FROM issue_messages WHERE status = 'pending' ORDER BY id LIMIT ?", (limit,)
         )
 
-    async def get_issue(self, issue_id: int) -> Optional[dict]:
+    async def get_issue(self, issue_id: int) -> dict | None:
         return await self.db.fetchone("SELECT * FROM issue_messages WHERE id = ?", (issue_id,))
 
-    async def reply_issue(self, issue_id: int, admin_id: int, reply: str) -> Optional[dict]:
+    async def reply_issue(self, issue_id: int, admin_id: int, reply: str) -> dict | None:
         async with self.db.tx() as conn:
             cur = await conn.execute(
                 "UPDATE issue_messages SET status = 'replied', admin_reply = ?, replied_at = ?, replied_by = ? WHERE id = ? AND status = 'pending'",
@@ -513,15 +520,27 @@ class Store:
 
     # =============================================================== checks
     async def chip_audit(self) -> dict:
-        """Consistency check used by tests and /admin audit.
+        """Consistency check used by tests and the admin panel.
 
-        Every chip in wallets and seats must be explained by the ledger and
-        the seat accounting: wallet == opening balance + sum(ledger) per user.
+        * every wallet equals the sum of its ledger entries (chips and gold);
+        * no negative wallet or seat;
+        * every active seat equals its buy-ins plus the net result of its
+          completed hands (a seat never gains chips from outside a hand).
         """
-        rows = await self.db.fetchall(
-            "SELECT p.user_id, p.current_balance, COALESCE((SELECT SUM(delta) FROM ledger l WHERE l.user_id = p.user_id AND currency = 'chips'), 0) AS ledger_sum"
+        mismatched = await self.db.fetchall(
+            "SELECT p.user_id, p.current_balance, p.gold,"
+            " COALESCE((SELECT SUM(delta) FROM ledger l WHERE l.user_id = p.user_id AND l.currency = 'chips'), 0) AS chips_ledger,"
+            " COALESCE((SELECT SUM(delta) FROM ledger l WHERE l.user_id = p.user_id AND l.currency = 'gold'), 0) AS gold_ledger"
             " FROM players p"
+            " WHERE p.current_balance != chips_ledger OR p.gold != gold_ledger"
         )
         negative = await self.db.scalar("SELECT COUNT(*) FROM players WHERE current_balance < 0 OR gold < 0")
         neg_seats = await self.db.scalar("SELECT COUNT(*) FROM seats WHERE stack < 0")
-        return {"players": rows, "negative_balances": negative, "negative_seats": neg_seats}
+        seat_mismatch = await self.db.scalar(
+            "SELECT COUNT(*) FROM seats s WHERE s.status = 'active' AND s.stack != s.buyin_total +"
+            " COALESCE((SELECT SUM(h.amount) FROM hand_history h WHERE h.table_id = s.table_id AND h.user_id = s.user_id"
+            "  AND h.hand_id IS NOT NULL AND h.timestamp >= s.joined_at), 0)"
+        )
+        return {"mismatched": mismatched, "negative_balances": negative, "negative_seats": neg_seats,
+                "seat_mismatch": seat_mismatch,
+                "ok": not mismatched and not negative and not neg_seats and not seat_mismatch}

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import combinations
-from typing import Iterable, List, Sequence, Tuple
 
 from .cards import Card
 
@@ -30,7 +30,7 @@ class HandValue:
     """Comparable hand strength: compare category first, then kickers."""
 
     category: int
-    kickers: Tuple[int, ...]
+    kickers: tuple[int, ...]
 
     @property
     def name_key(self) -> str:
@@ -94,9 +94,9 @@ def evaluate(cards: Iterable[Card]) -> HandValue:
     return max(evaluate_five(combo) for combo in combinations(cards, 5))
 
 
-def best_five(cards: Iterable[Card]) -> List[Card]:
+def best_five(cards: Iterable[Card]) -> list[Card]:
     cards = list(cards)
-    return list(max(combinations(cards, 5), key=evaluate_five))
+    return list(max(combinations(cards, 5), key=lambda combo: evaluate_five(list(combo))))
 
 
 def compare(a: Iterable[Card], b: Iterable[Card]) -> int:

@@ -19,9 +19,9 @@ Rules implemented:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .cards import Card, Deck
 from .evaluator import HandValue, evaluate
@@ -58,7 +58,7 @@ class Seat:
     name: str
     start_stack: int
     stack: int
-    hole: List[Card] = field(default_factory=list)
+    hole: list[Card] = field(default_factory=list)
     bet: int = 0  # chips committed on the current street
     contributed: int = 0  # chips committed this hand
     folded: bool = False
@@ -89,9 +89,9 @@ class SeatResult:
     contributed: int
     payout: int
     final_stack: int
-    hole: List[Card]
+    hole: list[Card]
     folded: bool
-    hand: Optional[HandValue]
+    hand: HandValue | None
 
     @property
     def delta(self) -> int:
@@ -100,14 +100,14 @@ class SeatResult:
 
 @dataclass
 class HandResult:
-    board: List[Card]
-    seats: List[SeatResult]
-    pots: List[dict]
+    board: list[Card]
+    seats: list[SeatResult]
+    pots: list[dict]
     ended_by: str  # "fold" | "showdown"
-    actions: List[dict]
+    actions: list[dict]
 
     @property
-    def winners(self) -> List[int]:
+    def winners(self) -> list[int]:
         return [s.user_id for s in self.seats if s.payout > 0]
 
     def by_user(self, user_id: int) -> SeatResult:
@@ -117,11 +117,11 @@ class HandResult:
 class HandEngine:
     def __init__(
         self,
-        players: Sequence[Tuple[int, str, int]],
+        players: Sequence[tuple[int, str, int]],
         button: int,
         small_blind: int,
         big_blind: int,
-        deck: Optional[Deck] = None,
+        deck: Deck | None = None,
     ):
         if not MIN_PLAYERS <= len(players) <= MAX_PLAYERS:
             raise ValueError("a hand needs 2..9 players")
@@ -134,30 +134,30 @@ class HandEngine:
         if any(stack <= 0 for _, _, stack in players):
             raise ValueError("every player in a hand needs chips")
 
-        self.seats: List[Seat] = [Seat(uid, name, stack, stack) for uid, name, stack in players]
+        self.seats: list[Seat] = [Seat(uid, name, stack, stack) for uid, name, stack in players]
         self.n = len(self.seats)
         self.button = button
         self.small_blind = small_blind
         self.big_blind = big_blind
         self.deck = deck or Deck()
-        self.board: List[Card] = []
+        self.board: list[Card] = []
         self.street = Street.PREFLOP
         self.current_bet = 0
         self.min_raise = big_blind
         self.raise_counter = 0
-        self.pending: Set[int] = set()
-        self.current: Optional[int] = None
-        self.actions: List[dict] = []
-        self.result: Optional[HandResult] = None
+        self.pending: set[int] = set()
+        self.current: int | None = None
+        self.actions: list[dict] = []
+        self.result: HandResult | None = None
 
         self._deal_hole_cards()
         self._post_blinds()
 
     # ------------------------------------------------------------------ setup
-    def _clockwise_from(self, start: int) -> List[int]:
+    def _clockwise_from(self, start: int) -> list[int]:
         return [(start + k) % self.n for k in range(self.n)]
 
-    def order_from_button(self, seats: Sequence[int]) -> List[int]:
+    def order_from_button(self, seats: Sequence[int]) -> list[int]:
         """Seats ordered clockwise starting left of the button."""
         wanted = set(seats)
         return [i for i in self._clockwise_from(self.button + 1) if i in wanted]
@@ -199,15 +199,22 @@ class HandEngine:
         self._set_next_actor(first, include_start=True)
 
     # ---------------------------------------------------------------- queries
-    def _able(self) -> List[int]:
+    def _able(self) -> list[int]:
         return [i for i, s in enumerate(self.seats) if not s.folded and not s.all_in]
 
-    def _live(self) -> List[int]:
+    def _live(self) -> list[int]:
         return [i for i, s in enumerate(self.seats) if not s.folded]
 
     @property
     def finished(self) -> bool:
         return self.result is not None
+
+    @property
+    def turn(self) -> int:
+        """Index of the seat to act; raises if nobody is to act (hand over)."""
+        if self.current is None:
+            raise IllegalAction("nobody is to act")
+        return self.current
 
     @property
     def pot(self) -> int:
@@ -412,18 +419,18 @@ class HandEngine:
 
     def _finish_showdown(self) -> None:
         live = self._live()
-        hands: Dict[int, HandValue] = {i: evaluate(self.seats[i].hole + self.board) for i in live}
+        hands: dict[int, HandValue] = {i: evaluate(self.seats[i].hole + self.board) for i in live}
         contributions = {i: s.contributed for i, s in enumerate(self.seats)}
         folded = {i for i, s in enumerate(self.seats) if s.folded}
         pots = build_pots(contributions, folded)
         payouts, details = distribute(pots, lambda i: hands[i], self.order_from_button)
         self._finalize(payouts, details, "showdown", hands)
 
-    def _finalize(self, payouts: Dict[int, int], pots: List[dict], ended_by: str, hands: Dict[int, HandValue]) -> None:
+    def _finalize(self, payouts: dict[int, int], pots: list[dict], ended_by: str, hands: dict[int, HandValue]) -> None:
         total_in = self.pot
         if sum(payouts.values()) != total_in:
             raise AssertionError(f"pot mismatch: paid {sum(payouts.values())} of {total_in}")
-        seats: List[SeatResult] = []
+        seats: list[SeatResult] = []
         for i, s in enumerate(self.seats):
             payout = payouts.get(i, 0)
             s.stack += payout

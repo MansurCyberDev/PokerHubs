@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import json
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 LANGS = ("ru", "en")
 DEFAULT_LANG = "ru"
 _DIR = Path(__file__).resolve().parent / "locales"
 
 
-@lru_cache(maxsize=None)
-def catalog(lang: str) -> Dict[str, str]:
+@cache
+def catalog(lang: str) -> dict[str, str]:
     with open(_DIR / f"{lang}.json", encoding="utf-8") as fh:
         data = json.load(fh)
     return {k: ("\n".join(v) if isinstance(v, list) else v) for k, v in data.items()}

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import FrozenSet, Mapping, Optional
 
 
 class ConfigError(ValueError):
@@ -28,11 +28,11 @@ def _int(env: Mapping[str, str], key: str, default: int, lo: int = 0, hi: int = 
 @dataclass(frozen=True)
 class Settings:
     token: str
-    admin_ids: FrozenSet[int] = field(default_factory=frozenset)
+    admin_ids: frozenset[int] = field(default_factory=frozenset)
     support_username: str = ""
     db_path: Path = Path("data/pokerhubs.db")
     backup_dir: Path = Path("backups")
-    log_dir: Optional[Path] = None
+    log_dir: Path | None = None
     log_level: str = "INFO"
     health_port: int = 8080
     starting_balance: int = 1000
@@ -46,7 +46,7 @@ class Settings:
     render_images: bool = True
 
     @classmethod
-    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Settings":
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
         token = env.get("POKER_BOT_TOKEN", "").strip()
         if not token:

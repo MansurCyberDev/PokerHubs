@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Mapping, Sequence, Set
 
 
 @dataclass
 class Pot:
     amount: int
-    eligible: List[int] = field(default_factory=list)  # seat indices, button order irrelevant
+    eligible: list[int] = field(default_factory=list)  # seat indices, button order irrelevant
 
 
-def build_pots(contributions: Mapping[int, int], folded: Set[int]) -> List[Pot]:
+def build_pots(contributions: Mapping[int, int], folded: set[int]) -> list[Pot]:
     """Split total contributions into a main pot and side pots.
 
     ``contributions`` maps seat index -> chips put in this hand (uncalled bets
@@ -20,7 +20,7 @@ def build_pots(contributions: Mapping[int, int], folded: Set[int]) -> List[Pot]:
     players are never eligible.
     """
     live_levels = sorted({c for i, c in contributions.items() if i not in folded and c > 0})
-    pots: List[Pot] = []
+    pots: list[Pot] = []
     prev = 0
     for level in live_levels:
         amount = sum(max(0, min(c, level) - prev) for c in contributions.values())
@@ -42,7 +42,7 @@ def build_pots(contributions: Mapping[int, int], folded: Set[int]) -> List[Pot]:
     return pots
 
 
-def split_amount(amount: int, winners_in_order: Sequence[int]) -> Dict[int, int]:
+def split_amount(amount: int, winners_in_order: Sequence[int]) -> dict[int, int]:
     """Split ``amount`` evenly; odd chips go one by one starting from the first
     winner (callers pass winners ordered clockwise from the button)."""
     if not winners_in_order:
@@ -57,14 +57,14 @@ def split_amount(amount: int, winners_in_order: Sequence[int]) -> Dict[int, int]
 def distribute(
     pots: Sequence[Pot],
     rank_of: Callable[[int], object],
-    order_from_button: Callable[[Sequence[int]], List[int]],
-) -> tuple[Dict[int, int], List[dict]]:
+    order_from_button: Callable[[Sequence[int]], list[int]],
+) -> tuple[dict[int, int], list[dict]]:
     """Award every pot to its best eligible hand(s).
 
     Returns (payouts by seat, per-pot details for history/rendering).
     """
-    payouts: Dict[int, int] = {}
-    details: List[dict] = []
+    payouts: dict[int, int] = {}
+    details: list[dict] = []
     for pot in pots:
         if not pot.eligible:
             continue

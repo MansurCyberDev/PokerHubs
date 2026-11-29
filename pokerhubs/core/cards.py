@@ -8,8 +8,8 @@ can choose which card is dealt: cards are shuffled once with
 from __future__ import annotations
 
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable, List, Optional
 
 SUITS = ("♠", "♥", "♦", "♣")
 RANKS = ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
@@ -44,7 +44,7 @@ class Card:
         return f"{_RANK_CODES.get(self.rank, self.rank)}{_SUIT_CODES[self.suit]}"
 
     @classmethod
-    def from_code(cls, code: str) -> "Card":
+    def from_code(cls, code: str) -> Card:
         code = code.strip()
         rank, suit = code[:-1], code[-1].lower()
         rank = _CODE_RANKS.get(rank.upper(), rank.upper())
@@ -60,11 +60,11 @@ class Card:
         return f"Card({self.code})"
 
 
-def full_deck() -> List[Card]:
+def full_deck() -> list[Card]:
     return [Card(rank, suit) for suit in SUITS for rank in RANKS]
 
 
-def parse_cards(codes: str) -> List[Card]:
+def parse_cards(codes: str) -> list[Card]:
     """Parse "Ah Kd 10s" / "AhKdTs" style strings (used by tests and history)."""
     parts = codes.replace(",", " ").split()
     if len(parts) == 1 and len(parts[0]) > 3:
@@ -92,23 +92,23 @@ class DeckExhausted(RuntimeError):
 class Deck:
     """A single 52-card deck. Every card can be dealt at most once."""
 
-    def __init__(self, cards: Optional[List[Card]] = None, rng: Optional[secrets.SystemRandom] = None):
+    def __init__(self, cards: list[Card] | None = None, rng: secrets.SystemRandom | None = None):
         if cards is None:
             cards = full_deck()
             (rng or _system_random).shuffle(cards)
         if len(set(cards)) != len(cards):
             raise ValueError("deck contains duplicate cards")
-        self._cards: List[Card] = list(cards)
-        self._dealt: List[Card] = []
+        self._cards: list[Card] = list(cards)
+        self._dealt: list[Card] = []
 
     def __len__(self) -> int:
         return len(self._cards)
 
     @property
-    def dealt(self) -> List[Card]:
+    def dealt(self) -> list[Card]:
         return list(self._dealt)
 
-    def deal(self, count: int = 1) -> List[Card]:
+    def deal(self, count: int = 1) -> list[Card]:
         if count < 0:
             raise ValueError("count must be >= 0")
         if count > len(self._cards):

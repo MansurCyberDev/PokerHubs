@@ -1,0 +1,43 @@
+[project]
+name = "pokerhubs"
+version = "2.0.0b1"
+description = "Texas Hold'em for Telegram groups. Virtual chips only, no real-money value."
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["Cards Design"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC"]
+ignore = [
+    "S101",  # assert is used for internal invariants and in tests
+    "S311",  # `random` is only used in tests; the deck uses secrets.SystemRandom
+    "S608",  # SQL built only from fixed column names, values are always bound
+    "B904",  # `raise UserError(...)` inside except is intentional (user-facing refusal)
+    "UP038",
+    "UP042",  # str-mixin enums keep str() == value, which the callback format relies on
+]
+
+[tool.ruff.lint.pycodestyle]
+max-line-length = 150  # long SQL strings and catalog rows read better on one line
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B", "ASYNC109", "ASYNC110"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+files = ["pokerhubs"]
+
+[tool.coverage.run]
+source = ["pokerhubs"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if __name__ == .__main__.:", "raise NotImplementedError"]

@@ -1,18 +1,17 @@
 """Test helpers: stacked decks for deterministic hands."""
 
-from typing import Dict, List
 
 from pokerhubs.core.cards import Card, Deck, full_deck, parse_cards
 
 
-def stacked_deck(n_players: int, button: int, holes: Dict[int, str], board: str = "") -> Deck:
+def stacked_deck(n_players: int, button: int, holes: dict[int, str], board: str = "") -> Deck:
     """Build a deck so that seat ``i`` receives ``holes[i]`` and the board is ``board``.
 
     Deal order matches HandEngine: two rounds clockwise from button+1, then
     burn, flop (3), burn, turn, burn, river. Unspecified cards are filled from
     the remaining deck in a fixed order.
     """
-    wanted: Dict[int, List[Card]] = {i: parse_cards(h) for i, h in holes.items()}
+    wanted: dict[int, list[Card]] = {i: parse_cards(h) for i, h in holes.items()}
     board_cards = parse_cards(board) if board else []
     used = {c for cs in wanted.values() for c in cs} | set(board_cards)
     if len(used) != sum(len(v) for v in wanted.values()) + len(board_cards):
@@ -23,7 +22,7 @@ def stacked_deck(n_players: int, button: int, holes: Dict[int, str], board: str 
         return filler.pop(0)
 
     order = [(button + 1 + k) % n_players for k in range(n_players)]
-    seq: List[Card] = []
+    seq: list[Card] = []
     for rnd in range(2):
         for i in order:
             hole = wanted.get(i)

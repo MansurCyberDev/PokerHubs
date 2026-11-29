@@ -210,9 +210,10 @@ async def test_ledger_explains_every_wallet(store):
     await store.claim_daily_bonus(2)
     await store.stand_up(s.id)
     audit = await store.chip_audit()
-    for row in audit["players"]:
-        assert row["current_balance"] == 1000 + row["ledger_sum"]
+    assert audit["mismatched"] == []
     assert audit["negative_balances"] == 0
+    assert audit["seat_mismatch"] == 0
+    assert audit["ok"]
 
 
 def _legacy_db(path):
@@ -262,6 +263,8 @@ async def test_migration_from_legacy_keeps_data_and_drops_luck(tmp_path):
         assert bob["current_balance"] == 0 and bob["language"] == "ru"  # repaired invalid values
         assert await db.scalar("SELECT COUNT(*) FROM kaspi_payments") == 1  # archived, untouched
         assert await db.scalar("SELECT COUNT(*) FROM issue_messages") == 1
+        audit = await Store(db).chip_audit()  # opening balances recorded in the ledger
+        assert audit["ok"], audit
         with pytest.raises(sqlite3.IntegrityError):
             await db.conn.execute("UPDATE players SET current_balance = -1 WHERE user_id = 10")
     finally:
