@@ -133,3 +133,27 @@ async def test_repost_lobby_and_show_state(manager, store, notifier):
     assert await manager.show_state(1)
     assert "стек 400" in notifier.to(1)[-1]["text"]
     assert not await manager.show_state(2)
+
+
+# ------------------------------------------------------------ ops CLI
+def test_tools_backup_rotation_audit_restore(tmp_path, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    from pokerhubs import tools
+
+    db = tmp_path / "live.db"
+    assert tools.main(["migrate", "--db", str(db)]) == 0
+    assert tools.main(["audit", "--db", str(db)]) == 0
+    for _ in range(3):
+        assert tools.main(["backup", "--db", str(db), "--dir", str(tmp_path / "bk"), "--keep", "2"]) == 0
+    # names are per-second; at least one file exists and never more than --keep
+    files = sorted((tmp_path / "bk").glob("pokerhubs-*.db"))
+    assert 1 <= len(files) <= 2
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO players (user_id, first_name, current_balance) VALUES (5, 'x', 77)")
+        conn.commit()
+    assert tools.main(["audit", "--db", str(db)]) == 1  # chips appeared without a ledger entry
+    assert tools.main(["restore", str(files[-1]), "--db", str(db)]) == 0
+    assert tools.main(["audit", "--db", str(db)]) == 0
+    capsys.readouterr()

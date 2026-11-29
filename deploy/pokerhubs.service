@@ -1,0 +1,36 @@
+# /etc/systemd/system/pokerhubs.service — see DEPLOYMENT.md
+[Unit]
+Description=PokerHubs Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pokerhubs
+Group=pokerhubs
+WorkingDirectory=/opt/pokerhubs
+EnvironmentFile=/etc/pokerhubs/pokerhubs.env
+ExecStartPre=/opt/pokerhubs/.venv/bin/python -m pokerhubs.tools migrate
+ExecStart=/opt/pokerhubs/.venv/bin/python -m pokerhubs
+# SIGINT lets python-telegram-bot stop cleanly: open tables are closed and stacks refunded.
+KillSignal=SIGINT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pokerhubs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

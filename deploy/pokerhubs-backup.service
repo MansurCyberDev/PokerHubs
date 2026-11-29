@@ -1,0 +1,15 @@
+[Unit]
+Description=PokerHubs database backup
+
+[Service]
+Type=oneshot
+User=pokerhubs
+Group=pokerhubs
+WorkingDirectory=/opt/pokerhubs
+EnvironmentFile=/etc/pokerhubs/pokerhubs.env
+ExecStart=/opt/pokerhubs/.venv/bin/python -m pokerhubs.tools backup
+ExecStartPost=/opt/pokerhubs/.venv/bin/python -m pokerhubs.tools audit
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pokerhubs
