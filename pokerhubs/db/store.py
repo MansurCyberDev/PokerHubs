@@ -1,0 +1,527 @@
+"""All persistent operations. Every chip movement is atomic and idempotent.
+
+Chip model
+----------
+* ``players.current_balance`` is the wallet.
+* Sitting at a table moves the chosen buy-in from the wallet to
+  ``seats.stack`` (ledger kind ``buyin``).
+* While a hand is played the engine works on an in-memory copy of the seat
+  stacks. Nothing is written to the seats until the hand completes, when
+  ``complete_hand`` applies every player's ``delta`` in one transaction,
+  guarded by ``hands.status`` so a result can never be applied twice.
+* Leaving the table moves the seat stack back to the wallet (``cashout``),
+  guarded by ``seats.status``. A crashed hand is simply voided: seat stacks
+  still hold their pre-hand values, so cash-out returns exactly what each
+  player had before the interrupted hand.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+import aiosqlite
+
+from .database import Database
+
+
+class StoreError(Exception):
+    pass
+
+
+class InsufficientChips(StoreError):
+    pass
+
+
+class AlreadySeated(StoreError):
+    pass
+
+
+class TableExists(StoreError):
+    pass
+
+
+class NotFound(StoreError):
+    pass
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: Optional[datetime] = None) -> str:
+    return (dt or utcnow()).isoformat(timespec="seconds")
+
+
+@dataclass
+class SeatRow:
+    id: int
+    table_id: int
+    user_id: int
+    seat_no: int
+    stack: int
+
+
+class Store:
+    def __init__(self, db: Database, starting_balance: int = 1000, daily_bonus: int = 500, win_gold: int = 5):
+        self.db = db
+        self.starting_balance = starting_balance
+        self.daily_bonus = daily_bonus
+        self.win_gold = win_gold
+
+    # ================================================================ wallet
+    async def _wallet(self, conn: aiosqlite.Connection, user_id: int, delta: int, kind: str, ref: str,
+                      currency: str = "chips") -> int:
+        """Change a balance inside an open transaction and write a ledger row.
+
+        Raises InsufficientChips if the balance would become negative and
+        StoreError("duplicate") if the same (kind, ref) was already applied.
+        """
+        column = "current_balance" if currency == "chips" else "gold"
+        cur = await conn.execute(
+            f"UPDATE players SET {column} = {column} + ? WHERE user_id = ? AND {column} + ? >= 0",
+            (delta, user_id, delta),
+        )
+        if cur.rowcount != 1:
+            exists = await (await conn.execute("SELECT 1 FROM players WHERE user_id = ?", (user_id,))).fetchone()
+            if not exists:
+                raise NotFound(f"player {user_id}")
+            raise InsufficientChips(f"user {user_id} cannot pay {-delta} {currency}")
+        balance = (await (await conn.execute(f"SELECT {column} FROM players WHERE user_id = ?", (user_id,))).fetchone())[0]
+        try:
+            await conn.execute(
+                "INSERT INTO ledger (user_id, currency, delta, balance_after, kind, ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id, currency, delta, balance, kind, ref, iso()),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise StoreError("duplicate ledger operation") from exc
+        return balance
+
+    # =============================================================== players
+    async def ensure_player(self, user_id: int, username: Optional[str], first_name: Optional[str]) -> dict:
+        row = await self.get_player(user_id)
+        if row is None:
+            async with self.db.tx() as conn:
+                await conn.execute(
+                    "INSERT OR IGNORE INTO players (user_id, username, first_name, current_balance, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (user_id, username or "", first_name or "", self.starting_balance, iso()),
+                )
+        elif (username or "") != (row["username"] or "") or (first_name or "") != (row["first_name"] or ""):
+            async with self.db.tx() as conn:
+                await conn.execute(
+                    "UPDATE players SET username = ?, first_name = ? WHERE user_id = ?",
+                    (username or "", first_name or row["first_name"] or "", user_id),
+                )
+        player = await self.get_player(user_id)
+        assert player is not None
+        return player
+
+    async def get_player(self, user_id: int) -> Optional[dict]:
+        return await self.db.fetchone("SELECT * FROM players WHERE user_id = ?", (user_id,))
+
+    async def get_language(self, user_id: int) -> str:
+        lang = await self.db.scalar("SELECT language FROM players WHERE user_id = ?", (user_id,))
+        return lang if lang in ("ru", "en") else "ru"
+
+    async def set_language(self, user_id: int, lang: str) -> None:
+        if lang not in ("ru", "en"):
+            raise ValueError(lang)
+        async with self.db.tx() as conn:
+            await conn.execute("UPDATE players SET language = ? WHERE user_id = ?", (lang, user_id))
+
+    async def find_player(self, query: str) -> List[dict]:
+        q = query.strip().lstrip("@")
+        if q.isdigit():
+            return await self.db.fetchall("SELECT * FROM players WHERE user_id = ?", (int(q),))
+        like = f"%{q}%"
+        return await self.db.fetchall(
+            "SELECT * FROM players WHERE username LIKE ? COLLATE NOCASE OR first_name LIKE ? COLLATE NOCASE ORDER BY user_id LIMIT 20",
+            (like, like),
+        )
+
+    async def list_players(self, offset: int = 0, limit: int = 20) -> List[dict]:
+        return await self.db.fetchall("SELECT * FROM players ORDER BY user_id LIMIT ? OFFSET ?", (limit, offset))
+
+    async def count_players(self) -> int:
+        return int(await self.db.scalar("SELECT COUNT(*) FROM players") or 0)
+
+    async def all_user_ids(self) -> List[int]:
+        return [r["user_id"] for r in await self.db.fetchall("SELECT user_id FROM players")]
+
+    async def leaderboard(self, limit: int = 10) -> List[dict]:
+        return await self.db.fetchall(
+            "SELECT user_id, first_name, username, games_won, total_winnings FROM players ORDER BY total_winnings DESC, games_won DESC LIMIT ?",
+            (limit,),
+        )
+
+    # ================================================================ bonus
+    async def claim_daily_bonus(self, user_id: int, now: Optional[datetime] = None) -> tuple[bool, int]:
+        """Fixed free chips once per 24 h. Returns (granted, amount_or_seconds_left)."""
+        now = now or utcnow()
+        cutoff = iso(now - timedelta(hours=24))
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "UPDATE players SET last_bonus = ? WHERE user_id = ? AND (last_bonus IS NULL OR last_bonus <= ?)",
+                (iso(now), user_id, cutoff),
+            )
+            if cur.rowcount == 1:
+                await self._wallet(conn, user_id, self.daily_bonus, "daily_bonus", iso(now))
+                return True, self.daily_bonus
+            row = await (await conn.execute("SELECT last_bonus FROM players WHERE user_id = ?", (user_id,))).fetchone()
+        if row is None:
+            raise NotFound(f"player {user_id}")
+        last = datetime.fromisoformat(row[0])
+        left = int((last + timedelta(hours=24) - now).total_seconds())
+        return False, max(1, left)
+
+    # ================================================================ shop
+    async def buy_cosmetic(self, user_id: int, kind: str, item_id: str, price: int) -> str:
+        """Buy a card/table skin with gold. Returns 'bought' | 'owned' | 'no_gold'."""
+        owned_col, active_col = ("owned_skins", "card_skin") if kind == "card" else ("owned_table_skins", "table_skin")
+        async with self.db.tx() as conn:
+            row = await (await conn.execute(f"SELECT {owned_col} FROM players WHERE user_id = ?", (user_id,))).fetchone()
+            if row is None:
+                raise NotFound(f"player {user_id}")
+            owned = json.loads(row[0] or '["classic"]')
+            if item_id in owned:
+                return "owned"
+            try:
+                if price:
+                    await self._wallet(conn, user_id, -price, f"buy_{kind}_skin", item_id, currency="gold")
+            except InsufficientChips:
+                return "no_gold"
+            owned.append(item_id)
+            await conn.execute(
+                f"UPDATE players SET {owned_col} = ?, {active_col} = ? WHERE user_id = ?",
+                (json.dumps(owned), item_id, user_id),
+            )
+        return "bought"
+
+    async def equip_cosmetic(self, user_id: int, kind: str, item_id: str) -> bool:
+        owned_col, active_col = ("owned_skins", "card_skin") if kind == "card" else ("owned_table_skins", "table_skin")
+        async with self.db.tx() as conn:
+            row = await (await conn.execute(f"SELECT {owned_col} FROM players WHERE user_id = ?", (user_id,))).fetchone()
+            if row is None or item_id not in json.loads(row[0] or '["classic"]'):
+                return False
+            await conn.execute(f"UPDATE players SET {active_col} = ? WHERE user_id = ?", (item_id, user_id))
+        return True
+
+    # ================================================================ tables
+    async def create_table(self, chat_id: int, creator_id: int, small_blind: int, big_blind: int,
+                           min_buyin: int, max_buyin: int, max_seats: int, language: str) -> int:
+        try:
+            async with self.db.tx() as conn:
+                cur = await conn.execute(
+                    "INSERT INTO poker_tables (chat_id, creator_id, status, small_blind, big_blind, min_buyin, max_buyin, max_seats, language, created_at)"
+                    " VALUES (?, ?, 'lobby', ?, ?, ?, ?, ?, ?, ?)",
+                    (chat_id, creator_id, small_blind, big_blind, min_buyin, max_buyin, max_seats, language, iso()),
+                )
+                return int(cur.lastrowid or 0)
+        except sqlite3.IntegrityError as exc:
+            raise TableExists(str(chat_id)) from exc
+
+    async def update_table_settings(self, table_id: int, small_blind: int, big_blind: int, min_buyin: int,
+                                    max_buyin: int, max_seats: int) -> None:
+        async with self.db.tx() as conn:
+            await conn.execute(
+                "UPDATE poker_tables SET small_blind = ?, big_blind = ?, min_buyin = ?, max_buyin = ?, max_seats = ?"
+                " WHERE id = ? AND status = 'lobby'",
+                (small_blind, big_blind, min_buyin, max_buyin, max_seats, table_id),
+            )
+
+    async def get_table(self, table_id: int) -> Optional[dict]:
+        return await self.db.fetchone("SELECT * FROM poker_tables WHERE id = ?", (table_id,))
+
+    async def open_table_for_chat(self, chat_id: int) -> Optional[dict]:
+        return await self.db.fetchone("SELECT * FROM poker_tables WHERE chat_id = ? AND status != 'closed'", (chat_id,))
+
+    async def open_tables(self) -> List[dict]:
+        return await self.db.fetchall("SELECT * FROM poker_tables WHERE status != 'closed' ORDER BY id")
+
+    async def set_table_running(self, table_id: int) -> None:
+        async with self.db.tx() as conn:
+            await conn.execute("UPDATE poker_tables SET status = 'running' WHERE id = ? AND status = 'lobby'", (table_id,))
+
+    async def active_seats(self, table_id: int) -> List[SeatRow]:
+        rows = await self.db.fetchall(
+            "SELECT id, table_id, user_id, seat_no, stack FROM seats WHERE table_id = ? AND status = 'active' ORDER BY seat_no",
+            (table_id,),
+        )
+        return [SeatRow(**r) for r in rows]
+
+    async def seat_of_user(self, user_id: int) -> Optional[SeatRow]:
+        r = await self.db.fetchone(
+            "SELECT id, table_id, user_id, seat_no, stack FROM seats WHERE user_id = ? AND status = 'active'", (user_id,)
+        )
+        return SeatRow(**r) if r else None
+
+    async def sit_down(self, table_id: int, user_id: int, buyin: int) -> SeatRow:
+        if buyin <= 0:
+            raise ValueError("buy-in must be positive")
+        try:
+            async with self.db.tx() as conn:
+                table = await (await conn.execute(
+                    "SELECT status, max_seats, min_buyin, max_buyin FROM poker_tables WHERE id = ?", (table_id,)
+                )).fetchone()
+                if table is None or table[0] == "closed":
+                    raise NotFound(f"table {table_id}")
+                if not table[2] <= buyin <= table[3]:
+                    raise ValueError("buy-in outside table limits")
+                taken = [r[0] for r in await (await conn.execute(
+                    "SELECT seat_no FROM seats WHERE table_id = ? AND status = 'active'", (table_id,)
+                )).fetchall()]
+                if len(taken) >= table[1]:
+                    raise StoreError("table is full")
+                seat_no = next(i for i in range(table[1]) if i not in taken)
+                cur = await conn.execute(
+                    "INSERT INTO seats (table_id, user_id, seat_no, stack, buyin_total, status, joined_at) VALUES (?, ?, ?, ?, ?, 'active', ?)",
+                    (table_id, user_id, seat_no, buyin, buyin, iso()),
+                )
+                seat_id = int(cur.lastrowid or 0)
+                await self._wallet(conn, user_id, -buyin, "buyin", f"seat:{seat_id}")
+        except sqlite3.IntegrityError as exc:
+            raise AlreadySeated(str(user_id)) from exc
+        return SeatRow(seat_id, table_id, user_id, seat_no, buyin)
+
+    async def stand_up(self, seat_id: int) -> int:
+        """Return the seat stack to the wallet. Idempotent: 0 on a repeat call."""
+        async with self.db.tx() as conn:
+            return await self._stand_up(conn, seat_id)
+
+    async def _stand_up(self, conn: aiosqlite.Connection, seat_id: int) -> int:
+        row = await (await conn.execute("SELECT user_id, stack FROM seats WHERE id = ? AND status = 'active'", (seat_id,))).fetchone()
+        if row is None:
+            return 0
+        user_id, stack = row
+        cur = await conn.execute(
+            "UPDATE seats SET status = 'left', cashout = stack, stack = 0, left_at = ? WHERE id = ? AND status = 'active'",
+            (iso(), seat_id),
+        )
+        if cur.rowcount != 1:
+            return 0
+        if stack:
+            await self._wallet(conn, user_id, stack, "cashout", f"seat:{seat_id}")
+        return int(stack)
+
+    async def close_table(self, table_id: int, reason: str) -> Dict[int, int]:
+        """Void any running hand, cash everybody out, close. Returns user -> chips returned."""
+        returned: Dict[int, int] = {}
+        async with self.db.tx() as conn:
+            await conn.execute(
+                "UPDATE hands SET status = 'voided', finished_at = ? WHERE table_id = ? AND status = 'in_progress'",
+                (iso(), table_id),
+            )
+            seats = await (await conn.execute(
+                "SELECT id, user_id FROM seats WHERE table_id = ? AND status = 'active'", (table_id,)
+            )).fetchall()
+            for seat_id, user_id in seats:
+                returned[user_id] = await self._stand_up(conn, seat_id)
+            await conn.execute(
+                "UPDATE poker_tables SET status = 'closed', closed_at = ?, close_reason = ? WHERE id = ? AND status != 'closed'",
+                (iso(), reason, table_id),
+            )
+        return returned
+
+    async def recover_after_restart(self) -> List[dict]:
+        """Close every table left open by a crash or restart, refunding stacks."""
+        out = []
+        for table in await self.open_tables():
+            returned = await self.close_table(table["id"], "restart")
+            out.append({"table": table, "returned": returned})
+        return out
+
+    # ================================================================= hands
+    async def start_hand(self, hand_id: str, table_id: int, hand_no: int, participants: Sequence[dict]) -> None:
+        async with self.db.tx() as conn:
+            await conn.execute(
+                "INSERT INTO hands (id, table_id, hand_no, status, started_at, summary) VALUES (?, ?, ?, 'in_progress', ?, ?)",
+                (hand_id, table_id, hand_no, iso(), json.dumps({"participants": list(participants)})),
+            )
+
+    async def void_hand(self, hand_id: str) -> bool:
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "UPDATE hands SET status = 'voided', finished_at = ? WHERE id = ? AND status = 'in_progress'", (iso(), hand_id)
+            )
+            return cur.rowcount == 1
+
+    async def complete_hand(self, hand_id: str, table_id: int, chat_id: int, seat_ids: Dict[int, int],
+                            results: Iterable[Any], summary: dict, button_user_id: Optional[int]) -> bool:
+        """Atomically apply a finished hand. Returns False if it was already applied.
+
+        ``results`` are engine SeatResult objects; ``seat_ids`` maps user -> seat id.
+        """
+        results = list(results)
+        if sum(r.payout - r.contributed for r in results) != 0:
+            raise StoreError("hand result does not conserve chips")
+        now = iso()
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "UPDATE hands SET status = 'complete', finished_at = ?, pot = ?, summary = ? WHERE id = ? AND status = 'in_progress'",
+                (now, sum(r.contributed for r in results), json.dumps(summary, ensure_ascii=False), hand_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            for r in results:
+                delta = r.payout - r.contributed
+                seat_id = seat_ids[r.user_id]
+                upd = await conn.execute(
+                    "UPDATE seats SET stack = stack + ? WHERE id = ? AND status = 'active' AND stack = ?",
+                    (delta, seat_id, r.start_stack),
+                )
+                if upd.rowcount != 1:
+                    raise StoreError(f"seat {seat_id} stack changed during the hand")
+                won = delta > 0
+                await conn.execute(
+                    "UPDATE players SET games_played = games_played + 1, games_won = games_won + ?,"
+                    " total_winnings = total_winnings + ?, biggest_win = MAX(biggest_win, ?) WHERE user_id = ?",
+                    (1 if won else 0, max(0, delta), max(0, delta), r.user_id),
+                )
+                await conn.execute(
+                    "INSERT INTO hand_history (chat_id, user_id, hand_data, result, amount, timestamp, hand_id, table_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        chat_id, r.user_id,
+                        json.dumps({"hole": [c.code for c in r.hole], "board": summary.get("board", []),
+                                    "hand": r.hand.name_key if r.hand else None, "contributed": r.contributed,
+                                    "payout": r.payout}),
+                        "win" if won else ("split" if delta == 0 and r.payout else "loss" if delta < 0 else "even"),
+                        delta, now, hand_id, table_id,
+                    ),
+                )
+                if won and self.win_gold:
+                    await self._wallet(conn, r.user_id, self.win_gold, "win_gold", hand_id, currency="gold")
+            await conn.execute(
+                "UPDATE poker_tables SET hands_played = hands_played + 1, button_user_id = ? WHERE id = ?",
+                (button_user_id, table_id),
+            )
+        return True
+
+    async def recent_hands(self, user_id: int, limit: int = 10) -> List[dict]:
+        return await self.db.fetchall(
+            "SELECT * FROM hand_history WHERE user_id = ? AND hand_id IS NOT NULL ORDER BY id DESC LIMIT ?", (user_id, limit)
+        )
+
+    async def table_results(self, table_id: int) -> List[dict]:
+        return await self.db.fetchall(
+            "SELECT s.user_id, p.first_name, s.buyin_total, COALESCE(s.cashout, s.stack) AS final"
+            " FROM seats s JOIN players p ON p.user_id = s.user_id WHERE s.table_id = ? ORDER BY s.id",
+            (table_id,),
+        )
+
+    # ============================================================ moderation
+    async def is_banned(self, user_id: int) -> bool:
+        return await self.db.scalar("SELECT 1 FROM banned_users WHERE user_id = ?", (user_id,)) is not None
+
+    async def ban(self, user_id: int, reason: str, admin_id: int) -> bool:
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "INSERT OR IGNORE INTO banned_users (user_id, reason, banned_by, banned_at) VALUES (?, ?, ?, ?)",
+                (user_id, reason, admin_id, iso()),
+            )
+            await self._admin_log(conn, admin_id, "ban", str(user_id), reason)
+            return cur.rowcount == 1
+
+    async def unban(self, user_id: int, admin_id: int) -> bool:
+        async with self.db.tx() as conn:
+            cur = await conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
+            await self._admin_log(conn, admin_id, "unban", str(user_id), "")
+            return cur.rowcount == 1
+
+    async def admin_grant_chips(self, admin_id: int, user_id: int, amount: int, reason: str) -> int:
+        """Audited manual correction of a wallet (support refunds). Never touches hands."""
+        async with self.db.tx() as conn:
+            balance = await self._wallet(conn, user_id, amount, "admin_adjust", f"{iso()}:{admin_id}")
+            await self._admin_log(conn, admin_id, "adjust_chips", str(user_id), f"{amount:+d} {reason}")
+            return balance
+
+    async def _admin_log(self, conn: aiosqlite.Connection, admin_id: int, action: str, target: str, details: str) -> None:
+        await conn.execute(
+            "INSERT INTO admin_log (admin_id, action, target, details, created_at) VALUES (?, ?, ?, ?, ?)",
+            (admin_id, action, target, details[:500], iso()),
+        )
+
+    async def admin_log(self, admin_id: int, action: str, target: str = "", details: str = "") -> None:
+        async with self.db.tx() as conn:
+            await self._admin_log(conn, admin_id, action, target, details)
+
+    async def recent_admin_log(self, limit: int = 20) -> List[dict]:
+        return await self.db.fetchall("SELECT * FROM admin_log ORDER BY id DESC LIMIT ?", (limit,))
+
+    async def record_error(self, source: str, message: str) -> None:
+        async with self.db.tx() as conn:
+            await conn.execute(
+                "INSERT INTO app_errors (created_at, source, message) VALUES (?, ?, ?)", (iso(), source[:100], message[:1000])
+            )
+            await conn.execute("DELETE FROM app_errors WHERE id <= (SELECT MAX(id) - 500 FROM app_errors)")
+
+    async def recent_errors(self, limit: int = 10) -> List[dict]:
+        return await self.db.fetchall("SELECT * FROM app_errors ORDER BY id DESC LIMIT ?", (limit,))
+
+    async def stats(self) -> dict:
+        q = self.db.scalar
+        return {
+            "players": await q("SELECT COUNT(*) FROM players"),
+            "banned": await q("SELECT COUNT(*) FROM banned_users"),
+            "open_tables": await q("SELECT COUNT(*) FROM poker_tables WHERE status != 'closed'"),
+            "hands_total": await q("SELECT COUNT(*) FROM hands WHERE status = 'complete'"),
+            "hands_24h": await q("SELECT COUNT(*) FROM hands WHERE status = 'complete' AND finished_at >= ?",
+                                 (iso(utcnow() - timedelta(hours=24)),)),
+            "wallet_chips": await q("SELECT COALESCE(SUM(current_balance), 0) FROM players"),
+            "table_chips": await q("SELECT COALESCE(SUM(stack), 0) FROM seats WHERE status = 'active'"),
+            "issues_pending": await q("SELECT COUNT(*) FROM issue_messages WHERE status = 'pending'"),
+            "legacy_payments": await q("SELECT COUNT(*) FROM kaspi_payments"),
+        }
+
+    async def legacy_payments_summary(self) -> dict:
+        """Aggregates only: the archived Kaspi records hold personal data."""
+        rows = await self.db.fetchall(
+            "SELECT status, COUNT(*) AS n, COALESCE(SUM(amount_kzt), 0) AS kzt FROM kaspi_payments GROUP BY status"
+        )
+        return {r["status"]: {"count": r["n"], "kzt": r["kzt"]} for r in rows}
+
+    # ================================================================ support
+    async def create_issue(self, user_id: int, username: str, first_name: str, message: str) -> int:
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "INSERT INTO issue_messages (user_id, username, first_name, message, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+                (user_id, username, first_name, message[:2000], iso()),
+            )
+            return int(cur.lastrowid or 0)
+
+    async def pending_issues(self, limit: int = 20) -> List[dict]:
+        return await self.db.fetchall(
+            "SELECT * FROM issue_messages WHERE status = 'pending' ORDER BY id LIMIT ?", (limit,)
+        )
+
+    async def get_issue(self, issue_id: int) -> Optional[dict]:
+        return await self.db.fetchone("SELECT * FROM issue_messages WHERE id = ?", (issue_id,))
+
+    async def reply_issue(self, issue_id: int, admin_id: int, reply: str) -> Optional[dict]:
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "UPDATE issue_messages SET status = 'replied', admin_reply = ?, replied_at = ?, replied_by = ? WHERE id = ? AND status = 'pending'",
+                (reply[:2000], iso(), admin_id, issue_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            await self._admin_log(conn, admin_id, "reply_issue", str(issue_id), "")
+        return await self.get_issue(issue_id)
+
+    # =============================================================== checks
+    async def chip_audit(self) -> dict:
+        """Consistency check used by tests and /admin audit.
+
+        Every chip in wallets and seats must be explained by the ledger and
+        the seat accounting: wallet == opening balance + sum(ledger) per user.
+        """
+        rows = await self.db.fetchall(
+            "SELECT p.user_id, p.current_balance, COALESCE((SELECT SUM(delta) FROM ledger l WHERE l.user_id = p.user_id AND currency = 'chips'), 0) AS ledger_sum"
+            " FROM players p"
+        )
+        negative = await self.db.scalar("SELECT COUNT(*) FROM players WHERE current_balance < 0 OR gold < 0")
+        neg_seats = await self.db.scalar("SELECT COUNT(*) FROM seats WHERE stack < 0")
+        return {"players": rows, "negative_balances": negative, "negative_seats": neg_seats}

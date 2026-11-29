@@ -1,0 +1,242 @@
+"""Versioned schema migrations (PRAGMA user_version).
+
+Version 1 is the legacy schema of the original bot, created idempotently so
+that both fresh databases and the existing production ``poker_stats.db``
+converge on the same starting point. Later versions never drop user data.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Awaitable, Callable, List
+
+import aiosqlite
+
+log = logging.getLogger(__name__)
+
+Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
+
+
+async def _script(conn: aiosqlite.Connection, sql: str) -> None:
+    """Run statements one by one (executescript would COMMIT our transaction)."""
+    for stmt in sql.split(";"):
+        if stmt.strip():
+            await conn.execute(stmt)
+
+
+async def _columns(conn: aiosqlite.Connection, table: str) -> set[str]:
+    async with conn.execute(f"PRAGMA table_info({table})") as cur:
+        return {row[1] for row in await cur.fetchall()}
+
+
+async def _v1_legacy(conn: aiosqlite.Connection) -> None:
+    await _script(conn, 
+        """
+        CREATE TABLE IF NOT EXISTS players (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            games_played INTEGER DEFAULT 0,
+            games_won INTEGER DEFAULT 0,
+            total_winnings INTEGER DEFAULT 0,
+            biggest_win INTEGER DEFAULT 0,
+            current_balance INTEGER DEFAULT 1000,
+            gold INTEGER DEFAULT 0,
+            card_skin TEXT DEFAULT 'classic',
+            owned_skins TEXT DEFAULT '["classic"]',
+            table_skin TEXT DEFAULT 'classic',
+            owned_table_skins TEXT DEFAULT '["classic"]',
+            language TEXT DEFAULT 'ru',
+            last_bonus TEXT
+        );
+        CREATE TABLE IF NOT EXISTS hand_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, user_id INTEGER, hand_data TEXT, result TEXT,
+            amount INTEGER, timestamp TEXT
+        );
+        CREATE TABLE IF NOT EXISTS kaspi_payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, username TEXT, first_name TEXT, item_type TEXT, item_id TEXT,
+            amount_kzt INTEGER, amount_item INTEGER, status TEXT DEFAULT 'pending',
+            receipt_photo_id TEXT, admin_comment TEXT, created_at TEXT, processed_at TEXT,
+            processed_by INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS issue_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, username TEXT, first_name TEXT, message TEXT,
+            status TEXT DEFAULT 'pending', admin_reply TEXT, created_at TEXT,
+            replied_at TEXT, replied_by INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS banned_users (
+            user_id INTEGER PRIMARY KEY, reason TEXT, banned_by INTEGER,
+            banned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS ad_cooldowns (
+            user_id INTEGER PRIMARY KEY, last_watched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    cols = await _columns(conn, "players")
+    for col, definition in [
+        ("gold", "INTEGER DEFAULT 0"),
+        ("card_skin", "TEXT DEFAULT 'classic'"),
+        ("owned_skins", "TEXT DEFAULT '[\"classic\"]'"),
+        ("language", "TEXT DEFAULT 'ru'"),
+        ("table_skin", "TEXT DEFAULT 'classic'"),
+        ("owned_table_skins", "TEXT DEFAULT '[\"classic\"]'"),
+        ("last_bonus", "TEXT"),
+    ]:
+        if col not in cols:
+            await conn.execute(f"ALTER TABLE players ADD COLUMN {col} {definition}")
+
+
+async def _v2_beta(conn: aiosqlite.Connection) -> None:
+    # Rebuild players with integrity constraints and without luck_multiplier.
+    await _script(conn, 
+        """
+        CREATE TABLE players_v2 (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            games_played INTEGER NOT NULL DEFAULT 0 CHECK (games_played >= 0),
+            games_won INTEGER NOT NULL DEFAULT 0 CHECK (games_won >= 0),
+            total_winnings INTEGER NOT NULL DEFAULT 0,
+            biggest_win INTEGER NOT NULL DEFAULT 0,
+            current_balance INTEGER NOT NULL DEFAULT 1000 CHECK (current_balance >= 0),
+            gold INTEGER NOT NULL DEFAULT 0 CHECK (gold >= 0),
+            card_skin TEXT NOT NULL DEFAULT 'classic',
+            owned_skins TEXT NOT NULL DEFAULT '["classic"]',
+            table_skin TEXT NOT NULL DEFAULT 'classic',
+            owned_table_skins TEXT NOT NULL DEFAULT '["classic"]',
+            language TEXT NOT NULL DEFAULT 'ru' CHECK (language IN ('ru', 'en')),
+            last_bonus TEXT,
+            created_at TEXT
+        );
+        INSERT INTO players_v2 (user_id, username, first_name, games_played, games_won, total_winnings,
+            biggest_win, current_balance, gold, card_skin, owned_skins, table_skin, owned_table_skins,
+            language, last_bonus)
+        SELECT user_id, username, first_name,
+            MAX(0, COALESCE(games_played, 0)), MAX(0, COALESCE(games_won, 0)), COALESCE(total_winnings, 0),
+            COALESCE(biggest_win, 0), MAX(0, COALESCE(current_balance, 0)), MAX(0, COALESCE(gold, 0)),
+            COALESCE(card_skin, 'classic'), COALESCE(owned_skins, '["classic"]'),
+            COALESCE(table_skin, 'classic'), COALESCE(owned_table_skins, '["classic"]'),
+            CASE WHEN language = 'en' THEN 'en' ELSE 'ru' END, last_bonus
+        FROM players;
+        DROP TABLE players;
+        ALTER TABLE players_v2 RENAME TO players;
+        CREATE INDEX IF NOT EXISTS ix_players_username ON players (username COLLATE NOCASE);
+        """
+    )
+    hh = await _columns(conn, "hand_history")
+    for col, definition in [("hand_id", "TEXT"), ("table_id", "INTEGER")]:
+        if col not in hh:
+            await conn.execute(f"ALTER TABLE hand_history ADD COLUMN {col} {definition}")
+    await _script(conn, 
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_hand_history_hand_user ON hand_history (hand_id, user_id)
+            WHERE hand_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS ix_hand_history_user ON hand_history (user_id, timestamp);
+        CREATE INDEX IF NOT EXISTS ix_kaspi_status ON kaspi_payments (status);
+        CREATE INDEX IF NOT EXISTS ix_issue_status ON issue_messages (status, created_at);
+
+        CREATE TABLE IF NOT EXISTS poker_tables (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            creator_id INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('lobby', 'running', 'closed')),
+            small_blind INTEGER NOT NULL CHECK (small_blind > 0),
+            big_blind INTEGER NOT NULL CHECK (big_blind >= small_blind),
+            min_buyin INTEGER NOT NULL CHECK (min_buyin > 0),
+            max_buyin INTEGER NOT NULL CHECK (max_buyin >= min_buyin),
+            max_seats INTEGER NOT NULL CHECK (max_seats BETWEEN 2 AND 9),
+            language TEXT NOT NULL DEFAULT 'ru',
+            button_user_id INTEGER,
+            hands_played INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            closed_at TEXT,
+            close_reason TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_tables_open_chat ON poker_tables (chat_id) WHERE status != 'closed';
+
+        CREATE TABLE IF NOT EXISTS seats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            table_id INTEGER NOT NULL REFERENCES poker_tables (id),
+            user_id INTEGER NOT NULL REFERENCES players (user_id),
+            seat_no INTEGER NOT NULL,
+            stack INTEGER NOT NULL CHECK (stack >= 0),
+            buyin_total INTEGER NOT NULL CHECK (buyin_total >= 0),
+            status TEXT NOT NULL CHECK (status IN ('active', 'left')),
+            cashout INTEGER,
+            joined_at TEXT NOT NULL,
+            left_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_seats_one_table_per_user ON seats (user_id) WHERE status = 'active';
+        CREATE INDEX IF NOT EXISTS ix_seats_table ON seats (table_id, status);
+
+        CREATE TABLE IF NOT EXISTS hands (
+            id TEXT PRIMARY KEY,
+            table_id INTEGER NOT NULL REFERENCES poker_tables (id),
+            hand_no INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('in_progress', 'complete', 'voided')),
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            pot INTEGER,
+            summary TEXT,
+            UNIQUE (table_id, hand_no)
+        );
+        CREATE INDEX IF NOT EXISTS ix_hands_status ON hands (status);
+
+        CREATE TABLE IF NOT EXISTS ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            currency TEXT NOT NULL CHECK (currency IN ('chips', 'gold')),
+            delta INTEGER NOT NULL,
+            balance_after INTEGER NOT NULL CHECK (balance_after >= 0),
+            kind TEXT NOT NULL,
+            ref TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (kind, ref, user_id, currency)
+        );
+        CREATE INDEX IF NOT EXISTS ix_ledger_user ON ledger (user_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS admin_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT,
+            details TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS app_errors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            message TEXT NOT NULL
+        );
+        DROP TABLE IF EXISTS ad_cooldowns;
+        """
+    )
+
+
+MIGRATIONS: List[Migration] = [_v1_legacy, _v2_beta]
+LATEST_VERSION = len(MIGRATIONS)
+
+
+async def migrate(conn: aiosqlite.Connection) -> int:
+    async with conn.execute("PRAGMA user_version") as cur:
+        version = (await cur.fetchone())[0]
+    if version > LATEST_VERSION:
+        raise RuntimeError(f"database schema v{version} is newer than this code (v{LATEST_VERSION})")
+    for target in range(version + 1, LATEST_VERSION + 1):
+        log.info("applying database migration v%d", target)
+        await conn.execute("PRAGMA foreign_keys = OFF")
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            await MIGRATIONS[target - 1](conn)
+            await conn.execute(f"PRAGMA user_version = {target}")
+        except BaseException:
+            await conn.execute("ROLLBACK")
+            raise
+        await conn.execute("COMMIT")
+        await conn.execute("PRAGMA foreign_keys = ON")
+    return LATEST_VERSION
