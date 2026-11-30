@@ -46,20 +46,23 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           install -m 700 -d ~/.ssh
+          KEY_READY=0
           if [ -n "$KEY_B64" ]; then
-            if ! printf '%s' "$KEY_B64" | base64 --decode > ~/.ssh/deploy; then
-              echo "::error::DEPLOY_SSH_KEY_B64 is not valid base64"
-              exit 1
+            if printf '%s' "$KEY_B64" | base64 --decode > ~/.ssh/deploy 2>/dev/null &&
+              ssh-keygen -y -P "" -f ~/.ssh/deploy >/dev/null 2>&1; then
+              KEY_READY=1
+            else
+              echo "::warning::DEPLOY_SSH_KEY_B64 did not decode to a valid unencrypted SSH key; trying DEPLOY_SSH_KEY"
             fi
-          elif [ -n "$KEY" ]; then
-            printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/deploy
-          else
-            echo "::error::Set DEPLOY_SSH_KEY_B64 (recommended) or DEPLOY_SSH_KEY"
-            exit 1
           fi
-          chmod 600 ~/.ssh/deploy
-          if ! ssh-keygen -y -P "" -f ~/.ssh/deploy >/dev/null 2>&1; then
-            echo "::error::Deploy key is invalid or encrypted; set an unencrypted OpenSSH private key"
+          if [ "$KEY_READY" -eq 0 ] && [ -n "$KEY" ]; then
+            printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/deploy
+            if ssh-keygen -y -P "" -f ~/.ssh/deploy >/dev/null 2>&1; then
+              KEY_READY=1
+            fi
+          fi
+          if [ "$KEY_READY" -ne 1 ]; then
+            echo "::error::No valid unencrypted SSH key. Set DEPLOY_SSH_KEY_B64 or DEPLOY_SSH_KEY"
             exit 1
           fi
           if [ -z "$KNOWN_HOSTS" ]; then
