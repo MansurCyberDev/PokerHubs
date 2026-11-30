@@ -53,7 +53,7 @@ echo 'command="/opt/pokerhubs/deploy/deploy.sh",no-port-forwarding,no-agent-forw
 chown deploy: /home/deploy/.ssh/authorized_keys && chmod 600 /home/deploy/.ssh/authorized_keys
 ```
 
-В GitHub: Settings → Secrets and variables → Actions → New repository secret:
+Job `Deploy` использует GitHub Environment `production`. Добавьте секреты в Settings → Environments → `production` → Environment secrets. При одинаковом имени секрет окружения имеет приоритет над секретом репозитория ([документация GitHub](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment)).
 
 | Секрет | Значение |
 |---|---|
@@ -66,7 +66,7 @@ chown deploy: /home/deploy/.ssh/authorized_keys && chmod 600 /home/deploy/.ssh/a
 base64 < ~/.ssh/pokerhubs_deploy | tr -d '\n'
 ```
 
-Задайте `DEPLOY_SSH_KEY_B64` в Settings → Secrets and variables → Actions; workflow проверит формат ключа до SSH-подключения. Ключ должен быть отдельным, без passphrase, и соответствовать публичному ключу в `/home/deploy/.ssh/authorized_keys`. После замены секрета повторите Actions → Deploy → Run workflow.
+Задайте `DEPLOY_SSH_KEY_B64` именно в `production` → Environment secrets; workflow проверит формат ключа до SSH-подключения. Используйте отдельный ключ без passphrase, соответствующий публичному ключу с принудительной командой в `/home/deploy/.ssh/authorized_keys`. После замены секрета повторите Actions → Deploy → Run workflow.
 
 Пока `DEPLOY_HOST` не задан, job пропускается. Ручной запуск: Actions → Deploy → Run workflow.
 Ручной деплой на сервере: `sudo -u deploy /opt/pokerhubs/deploy/deploy.sh` (последний `main`).
