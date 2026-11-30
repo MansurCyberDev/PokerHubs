@@ -2,7 +2,8 @@ name: Deploy
 
 # Runs after CI passes on main. Needs repository secrets:
 #   DEPLOY_HOST         server IP or name
-#   DEPLOY_SSH_KEY      private key whose public half sits in /home/deploy/.ssh/authorized_keys
+#   DEPLOY_SSH_KEY_B64  base64-encoded unencrypted private deploy key (preferred)
+#   DEPLOY_SSH_KEY      legacy raw private key; CRLF line endings are normalized
 #                       with command="/opt/pokerhubs/deploy/deploy.sh" (see DEPLOYMENT.md)
 #   DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan -t ed25519 <host>` checked by hand once
 # Without DEPLOY_HOST the job is skipped, so forks and an unconfigured repo stay green.
@@ -40,11 +41,31 @@ jobs:
         env:
           HOST: ${{ secrets.DEPLOY_HOST }}
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KEY_B64: ${{ secrets.DEPLOY_SSH_KEY_B64 }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          if [ -n "$KEY_B64" ]; then
+            if ! printf '%s' "$KEY_B64" | base64 --decode > ~/.ssh/deploy; then
+              echo "::error::DEPLOY_SSH_KEY_B64 is not valid base64"
+              exit 1
+            fi
+          elif [ -n "$KEY" ]; then
+            printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/deploy
+          else
+            echo "::error::Set DEPLOY_SSH_KEY_B64 (recommended) or DEPLOY_SSH_KEY"
+            exit 1
+          fi
+          chmod 600 ~/.ssh/deploy
+          if ! ssh-keygen -y -P "" -f ~/.ssh/deploy >/dev/null 2>&1; then
+            echo "::error::Deploy key is invalid or encrypted; set an unencrypted OpenSSH private key"
+            exit 1
+          fi
+          if [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::DEPLOY_KNOWN_HOSTS is empty"
+            exit 1
+          fi
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "deploy@$HOST" "deploy $SHA"
       - name: Clean up key
