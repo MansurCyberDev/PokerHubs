@@ -61,7 +61,10 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitRootLogin prohibit-password
 SSHD
-sshd -t && systemctl reload ssh
+ssh-keygen -A                       # some images ship without an ed25519 host key
+install -d -m 755 /run/sshd         # Ubuntu 24.04 socket activation: absent until the first sshd start
+sshd -t
+systemctl restart ssh
 
 # firewall: only SSH in (the bot uses long polling, health listens on 127.0.0.1)
 ufw default deny incoming
