@@ -24,6 +24,8 @@ class Responder(Protocol):
 
     async def edit(self, text: str, buttons: Buttons | None = None) -> None: ...
 
+    async def show_photo(self, image: bytes, caption: str = "", buttons: Buttons | None = None) -> int | None: ...
+
     async def answer(self, text: str = "", alert: bool = False) -> None: ...
 
 
@@ -61,6 +63,10 @@ class Ctx:
             await self.responder.edit(text, buttons)
         else:
             await self.responder.reply(text, buttons)
+
+    async def show_photo(self, image: bytes, caption: str = "", buttons: Buttons | None = None) -> int | None:
+        """Send a designed image menu; callback responders replace the previous menu message."""
+        return await self.responder.show_photo(image, caption, buttons)
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         await self.responder.answer(text, alert)
@@ -107,6 +113,7 @@ class RecordingResponder:
         self.replies: list[tuple[str, Buttons | None]] = []
         self.edits: list[tuple[str, Buttons | None]] = []
         self.answers: list[tuple[str, bool]] = []
+        self.photos: list[dict] = []
         self.shown: list[tuple[str, Buttons | None]] = []  # replies and edits in order
 
     async def reply(self, text: str, buttons: Buttons | None = None) -> int | None:
@@ -117,6 +124,12 @@ class RecordingResponder:
     async def edit(self, text: str, buttons: Buttons | None = None) -> None:
         self.edits.append((text, buttons))
         self.shown.append((text, buttons))
+
+    async def show_photo(self, image: bytes, caption: str = "", buttons: Buttons | None = None) -> int | None:
+        self.photos.append({"bytes": len(image), "caption": caption, "buttons": buttons})
+        self.replies.append((caption, buttons))
+        self.shown.append((caption, buttons))
+        return len(self.replies)
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         if self.answers:  # Telegram accepts only the first answer to a callback
