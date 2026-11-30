@@ -181,7 +181,7 @@ def render_menu(chips: int, gold: int, subtitle: str, chips_label: str, gold_lab
 
     draw.rounded_rectangle((18, 18, width - 18, height - 18), radius=30,
                            fill=(17, 28, 37, 255), outline=(43, 57, 67, 255), width=3)
-    draw.rounded_rectangle((44, 44, width - 44, height - 112), radius=28, fill=panel)
+    draw.rounded_rectangle((44, 44, width - 44, height - 44), radius=28, fill=panel)
 
     title = "♠ PokerHubs"
     title_font = _font(66)
