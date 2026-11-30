@@ -4,7 +4,7 @@ name: Deploy
 #   DEPLOY_HOST         server IP or name
 #   DEPLOY_SSH_KEY_B64  base64-encoded unencrypted private deploy key (preferred)
 #   DEPLOY_SSH_KEY      legacy raw private key; CRLF line endings are normalized
-#                       with command="/opt/pokerhubs/deploy/deploy.sh" (see DEPLOYMENT.md)
+# Both keys must match the public key installed with the deploy.sh forced command.
 #   DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan -t ed25519 <host>` checked by hand once
 # Without DEPLOY_HOST the job is skipped, so forks and an unconfigured repo stay green.
 
