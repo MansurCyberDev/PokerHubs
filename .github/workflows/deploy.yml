@@ -1,0 +1,52 @@
+name: Deploy
+
+# Runs after CI passes on main. Needs repository secrets:
+#   DEPLOY_HOST         server IP or name
+#   DEPLOY_SSH_KEY      private key whose public half sits in /home/deploy/.ssh/authorized_keys
+#                       with command="/opt/pokerhubs/deploy/deploy.sh" (see DEPLOYMENT.md)
+#   DEPLOY_KNOWN_HOSTS  output of `ssh-keyscan -t ed25519 <host>` checked by hand once
+# Without DEPLOY_HOST the job is skipped, so forks and an unconfigured repo stay green.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check configuration
+        id: cfg
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          if [ -z "$HOST" ]; then echo "DEPLOY_HOST not set, skipping"; echo "skip=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Deploy
+        if: steps.cfg.outputs.skip != '1'
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes "deploy@$HOST" "deploy $SHA"
+      - name: Clean up key
+        if: always()
+        run: rm -f ~/.ssh/deploy

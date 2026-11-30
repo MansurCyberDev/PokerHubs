@@ -1,0 +1,38 @@
+# docker compose up -d --build
+# Secrets come from .env (never committed). See DEPLOYMENT.md.
+services:
+  bot:
+    build: .
+    image: pokerhubs:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      POKER_DB_PATH: /app/data/pokerhubs.db
+      POKER_BACKUP_DIR: /app/backups
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+    # The health endpoint stays inside the container; nothing is published.
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # One-shot backup: `docker compose run --rm backup` (schedule it with cron/systemd).
+  backup:
+    image: pokerhubs:latest
+    profiles: ["tools"]
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+      - ./backups:/app/backups
+    entrypoint: ["python", "-m", "pokerhubs.tools", "backup"]

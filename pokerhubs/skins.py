@@ -1,0 +1,34 @@
+"""Cosmetic items. Bought only with gold, which is earned in play and never sold."""
+
+from __future__ import annotations
+
+from typing import Any
+
+CARD_SKINS: dict[str, dict[str, Any]] = {
+    "classic": {"name": {"ru": "🃏 Классическая", "en": "🃏 Classic"}, "price": 0, "folder": "Bordered"},
+    "ornate": {"name": {"ru": "🪄 Орнамент", "en": "🪄 Ornamental"}, "price": 150, "folder": "Ornamental"},
+}
+DEFAULT_CARD_SKIN = "classic"
+
+TABLE_SKINS: dict[str, dict[str, Any]] = {
+    "classic": {"name": {"ru": "🟢 Классический", "en": "🟢 Classic"}, "price": 0, "color": "#2d5a27", "border_style": "wood"},
+    "red": {"name": {"ru": "🔴 Красный", "en": "🔴 Red"}, "price": 100, "color": "#8b0000", "border_style": "wood"},
+    "blue": {"name": {"ru": "🔵 Синий", "en": "🔵 Blue"}, "price": 150, "color": "#1e3a5f", "border_style": "wood"},
+    "home": {"name": {"ru": "🏠 Домашний", "en": "🏠 Home"}, "price": 250, "color": "#8b4513", "border_style": "rustic"},
+    "casino": {"name": {"ru": "🎰 Казино", "en": "🎰 Casino"}, "price": 500, "color": "#0d3b1a", "border_style": "gold"},
+    "underground": {"name": {"ru": "🎭 Подполье", "en": "🎭 Underground"}, "price": 750, "color": "#1a1a1a", "border_style": "metal"},
+    "royal": {"name": {"ru": "👑 Королевский", "en": "👑 Royal"}, "price": 1000, "color": "#4a0e4e", "border_style": "gold"},
+    "luxury": {"name": {"ru": "💎 Люкс", "en": "💎 Luxury"}, "price": 1500, "color": "#1a1a2e", "border_style": "platinum"},
+    "space": {"name": {"ru": "🌌 Космос", "en": "🌌 Space"}, "price": 2000, "color": "#0a0a2e", "border_style": "neon"},
+}
+DEFAULT_TABLE_SKIN = "classic"
+
+
+def table_skin_info(skin_id: str) -> dict:
+    return TABLE_SKINS.get(skin_id, TABLE_SKINS[DEFAULT_TABLE_SKIN])
+
+
+def skin_name(kind: str, skin_id: str, lang: str) -> str:
+    catalog = CARD_SKINS if kind == "card" else TABLE_SKINS
+    item = catalog.get(skin_id) or catalog["classic"]
+    return item["name"].get(lang, item["name"]["ru"])

@@ -1,0 +1,137 @@
+"""Framework-neutral request context used by every handler.
+
+The Telegram glue (``bot/telegram.py``) builds a :class:`Ctx` from an update;
+tests build one with :class:`RecordingResponder`. Handlers never touch
+python-telegram-bot objects directly, which keeps them unit-testable.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from ..config import Settings
+from ..db.store import Store
+from ..i18n import t
+from ..services.notifier import Buttons, Notifier
+from ..services.tables import TableManager
+
+
+class Responder(Protocol):
+    async def reply(self, text: str, buttons: Buttons | None = None) -> int | None: ...
+
+    async def edit(self, text: str, buttons: Buttons | None = None) -> None: ...
+
+    async def answer(self, text: str = "", alert: bool = False) -> None: ...
+
+
+@dataclass
+class Ctx:
+    user_id: int
+    username: str
+    first_name: str
+    chat_id: int
+    chat_type: str  # "private" | "group" | "supergroup" | "channel"
+    chat_title: str
+    lang: str
+    is_admin: bool
+    responder: Responder
+    is_callback: bool = False
+
+    @property
+    def private(self) -> bool:
+        return self.chat_type == "private"
+
+    @property
+    def user(self) -> dict:
+        return {"user_id": self.user_id, "username": self.username, "first_name": self.first_name,
+                "chat_title": self.chat_title}
+
+    def t(self, key: str, **params: object) -> str:
+        return t(self.lang, key, **params)
+
+    async def reply(self, text: str, buttons: Buttons | None = None) -> int | None:
+        return await self.responder.reply(text, buttons)
+
+    async def show(self, text: str, buttons: Buttons | None = None) -> None:
+        """Edit the menu message in place for callbacks, send a new one for commands."""
+        if self.is_callback:
+            await self.responder.edit(text, buttons)
+        else:
+            await self.responder.reply(text, buttons)
+
+    async def answer(self, text: str = "", alert: bool = False) -> None:
+        await self.responder.answer(text, alert)
+
+
+class RateLimiter:
+    """Sliding-window limiter per user (in memory; resets on restart by design)."""
+
+    def __init__(self, limit: int = 12, window: float = 10.0, clock=time.monotonic):
+        self.limit = limit
+        self.window = window
+        self.clock = clock
+        self._hits: dict[int, deque[float]] = defaultdict(deque)
+
+    def allow(self, user_id: int) -> bool:
+        now = self.clock()
+        hits = self._hits[user_id]
+        while hits and now - hits[0] > self.window:
+            hits.popleft()
+        if len(hits) >= self.limit:
+            return False
+        hits.append(now)
+        return True
+
+
+@dataclass
+class App:
+    settings: Settings
+    store: Store
+    tables: TableManager
+    notifier: Notifier
+    bot_username: str = ""
+    # user_id -> what the next private text message means ("issue", "reply:<id>", ...)
+    pending_input: dict[int, str] = field(default_factory=dict)
+    # admin_id -> broadcast text waiting for confirmation
+    pending_broadcast: dict[int, str] = field(default_factory=dict)
+    limiter: RateLimiter = field(default_factory=RateLimiter)
+
+
+class RecordingResponder:
+    """Test double that records what a handler showed."""
+
+    def __init__(self) -> None:
+        self.replies: list[tuple[str, Buttons | None]] = []
+        self.edits: list[tuple[str, Buttons | None]] = []
+        self.answers: list[tuple[str, bool]] = []
+        self.shown: list[tuple[str, Buttons | None]] = []  # replies and edits in order
+
+    async def reply(self, text: str, buttons: Buttons | None = None) -> int | None:
+        self.replies.append((text, buttons))
+        self.shown.append((text, buttons))
+        return len(self.replies)
+
+    async def edit(self, text: str, buttons: Buttons | None = None) -> None:
+        self.edits.append((text, buttons))
+        self.shown.append((text, buttons))
+
+    async def answer(self, text: str = "", alert: bool = False) -> None:
+        if self.answers:  # Telegram accepts only the first answer to a callback
+            return
+        self.answers.append((text, alert))
+
+    @property
+    def last_text(self) -> str:
+        return self.shown[-1][0] if self.shown else ""
+
+    @property
+    def last_buttons(self) -> list[tuple[str, str]]:
+        rows = self.shown[-1][1] if self.shown else None
+        return [b for row in rows or [] for b in row]
+
+    @property
+    def all_text(self) -> str:
+        return "\n".join([x[0] for x in self.shown] + [a[0] for a in self.answers])
