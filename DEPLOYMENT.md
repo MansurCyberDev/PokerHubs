@@ -20,7 +20,51 @@ docker compose ps                          # STATUS: healthy
 
 Бэкап: `docker compose run --rm backup` (повесьте на cron, например каждые 6 часов).
 
-## Вариант 2: systemd
+## Быстрый старт на чистом Ubuntu 24.04
+
+```bash
+# на ноутбуке: ключ и вход
+ssh-copy-id -i ~/.ssh/pokerhubs.pub root@<IP>
+ssh -i ~/.ssh/pokerhubs root@<IP>
+# на сервере
+curl -fsSL https://raw.githubusercontent.com/MansurCyberDev/PokerHubs/main/deploy/bootstrap.sh -o bootstrap.sh
+bash bootstrap.sh            # пакеты, пользователи, venv, systemd, ufw, fail2ban, SSH только по ключам
+nano /etc/pokerhubs/pokerhubs.env   # POKER_BOT_TOKEN, POKER_ADMIN_IDS
+systemctl start pokerhubs && journalctl -u pokerhubs -f
+```
+
+`bootstrap.sh` откажется работать, если у root нет SSH-ключа (иначе после отключения паролей вы потеряете доступ).
+
+## Автодеплой из GitHub
+
+После зелёного CI на `main` workflow `Deploy` заходит на сервер пользователем `deploy` и запускает
+`deploy/deploy.sh <sha>`: бэкап базы с аудитом фишек, переключение на коммит, `pip install`, перезапуск,
+проверка `/health`. Если бот не поднялся за 40 секунд, скрипт сам откатывается на предыдущий коммит.
+
+Настройка один раз:
+
+```bash
+# на ноутбуке: отдельный ключ только для деплоя
+ssh-keygen -t ed25519 -C github-deploy -f ~/.ssh/pokerhubs_deploy -N ""
+# на сервере (root): ключ может только запускать deploy.sh
+install -d -o deploy -g deploy -m 700 /home/deploy/.ssh
+echo 'command="/opt/pokerhubs/deploy/deploy.sh",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty <содержимое pokerhubs_deploy.pub>' \
+  >> /home/deploy/.ssh/authorized_keys
+chown deploy: /home/deploy/.ssh/authorized_keys && chmod 600 /home/deploy/.ssh/authorized_keys
+```
+
+В GitHub: Settings → Secrets and variables → Actions → New repository secret:
+
+| Секрет | Значение |
+|---|---|
+| `DEPLOY_HOST` | IP сервера |
+| `DEPLOY_SSH_KEY` | содержимое `~/.ssh/pokerhubs_deploy` (приватная часть) |
+| `DEPLOY_KNOWN_HOSTS` | вывод `ssh-keyscan -t ed25519 <IP>` (сверить отпечаток с `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` на сервере) |
+
+Пока `DEPLOY_HOST` не задан, job пропускается. Ручной запуск: Actions → Deploy → Run workflow.
+Ручной деплой на сервере: `sudo -u deploy /opt/pokerhubs/deploy/deploy.sh` (последний `main`).
+
+## Вариант 2: systemd (вручную)
 
 ```bash
 sudo useradd --system --home /var/lib/pokerhubs --shell /usr/sbin/nologin pokerhubs
