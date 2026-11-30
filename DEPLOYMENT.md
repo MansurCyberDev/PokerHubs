@@ -58,8 +58,11 @@ chown deploy: /home/deploy/.ssh/authorized_keys && chmod 600 /home/deploy/.ssh/a
 | Секрет | Значение |
 |---|---|
 | `DEPLOY_HOST` | IP сервера |
-| `DEPLOY_SSH_KEY` | содержимое `~/.ssh/pokerhubs_deploy` (приватная часть) |
+| `DEPLOY_SSH_KEY_B64` | base64 от приватного ключа (рекомендуется): `base64 < ~/.ssh/pokerhubs_deploy \| tr -d '\\n'`; вставить одной строкой |
+| `DEPLOY_SSH_KEY` | резервный вариант: содержимое приватного ключа с заголовком `BEGIN OPENSSH PRIVATE KEY` |
 | `DEPLOY_KNOWN_HOSTS` | вывод `ssh-keyscan -t ed25519 <IP>` (сверить отпечаток с `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` на сервере) |
+
+Задайте `DEPLOY_SSH_KEY_B64` в Settings → Secrets and variables → Actions; workflow проверит формат ключа до SSH-подключения. Ключ должен быть отдельным, без passphrase, и соответствовать публичному ключу в `/home/deploy/.ssh/authorized_keys`. После замены секрета повторите Actions → Deploy → Run workflow.
 
 Пока `DEPLOY_HOST` не задан, job пропускается. Ручной запуск: Actions → Deploy → Run workflow.
 Ручной деплой на сервере: `sudo -u deploy /opt/pokerhubs/deploy/deploy.sh` (последний `main`).
