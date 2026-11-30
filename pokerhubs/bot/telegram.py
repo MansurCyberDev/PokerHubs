@@ -133,10 +133,18 @@ class UpdateResponder:
 
     async def edit(self, text: str, buttons: Buttons | None = None) -> None:
         query = self.update.callback_query
-        if query and query.message and await self.app.notifier.edit(query.message.chat.id, query.message.message_id,
-                                                                    text, buttons):
-            return
+        if query and query.message:
+            if getattr(query.message, "photo", None):
+                await self.app.notifier.delete(query.message.chat.id, query.message.message_id)
+            elif await self.app.notifier.edit(query.message.chat.id, query.message.message_id, text, buttons):
+                return
         await self.reply(text, buttons)
+
+    async def show_photo(self, image: bytes, caption: str = "", buttons: Buttons | None = None) -> int | None:
+        query = self.update.callback_query
+        if query and query.message:
+            await self.app.notifier.delete(query.message.chat.id, query.message.message_id)
+        return await self.app.notifier.send_photo(self._chat_id, image, caption, buttons)
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         query = self.update.callback_query
