@@ -16,12 +16,14 @@ def back_row(ctx: Ctx) -> list:
 
 
 def main_buttons(ctx: Ctx) -> list:
+    """Arrange the Telegram keyboard like the reference menu: one primary action, then paired tiles."""
     return [
-        [(ctx.t("menu.play"), "m:play"), (ctx.t("menu.profile"), "m:profile")],
-        [(ctx.t("menu.bonus"), "m:bonus"), (ctx.t("menu.top"), "m:top")],
-        [(ctx.t("menu.history"), "m:history"), (ctx.t("menu.shop"), "m:shop")],
-        [(ctx.t("menu.rules"), "m:rules"), (ctx.t("menu.help"), "m:help")],
-        [(ctx.t("menu.language"), "m:lang"), (ctx.t("menu.support"), "m:support")],
+        [(ctx.t("menu.play"), "m:play")],
+        [(ctx.t("menu.profile"), "m:profile"), (ctx.t("menu.top"), "m:top")],
+        [(ctx.t("menu.bonus"), "m:bonus"), (ctx.t("menu.shop"), "m:shop")],
+        [(ctx.t("menu.history"), "m:history"), (ctx.t("menu.rules"), "m:rules")],
+        [(ctx.t("menu.language"), "m:lang"), (ctx.t("menu.help"), "m:help")],
+        [(ctx.t("menu.support"), "m:support")],
     ]
 
 
@@ -44,7 +46,7 @@ async def show_main(app: App, ctx: Ctx) -> None:
     balance = player["current_balance"] if player else 0
     gold = player["gold"] if player else 0
     seat = app.tables.session_for_user(ctx.user_id)
-    lines = [ctx.t("menu.title"), ctx.t("menu.balance", chips=balance, gold=gold)]
+    lines = [ctx.t("menu.title"), ctx.t("menu.subtitle"), ctx.t("menu.balance", chips=balance, gold=gold)]
     if seat:
         lines.append(ctx.t("menu.seated", stack=seat.seats[ctx.user_id].stack))
     lines.append(ctx.t("menu.virtual_note"))
