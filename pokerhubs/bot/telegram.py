@@ -134,7 +134,7 @@ class UpdateResponder:
     async def edit(self, text: str, buttons: Buttons | None = None) -> None:
         query = self.update.callback_query
         if query and query.message:
-            if query.message.photo:
+            if getattr(query.message, "photo", None):
                 await self.app.notifier.delete(query.message.chat.id, query.message.message_id)
             elif await self.app.notifier.edit(query.message.chat.id, query.message.message_id, text, buttons):
                 return
