@@ -1,6 +1,7 @@
 name: Deploy
 
-# Runs after CI passes on main. Needs repository secrets:
+# Runs after CI passes on main. Secrets below should be set in the `production` GitHub Environment.
+# Environment-level secrets override same-named repository secrets.
 #   DEPLOY_HOST         server IP or name
 #   DEPLOY_SSH_KEY_B64  base64-encoded unencrypted private deploy key (preferred)
 #   DEPLOY_SSH_KEY      legacy raw private key; CRLF line endings are normalized
