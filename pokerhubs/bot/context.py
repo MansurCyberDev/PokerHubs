@@ -7,6 +7,7 @@ python-telegram-bot objects directly, which keeps them unit-testable.
 
 from __future__ import annotations
 
+import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -17,6 +18,18 @@ from ..db.store import Store
 from ..i18n import t
 from ..services.notifier import Buttons, Notifier
 from ..services.tables import TableManager
+
+_UINT = re.compile(r"[0-9]{1,15}")
+
+
+def as_uint(text: str) -> int | None:
+    """Parse a plain non-negative integer from a button or typed text.
+
+    ``str.isdigit`` also accepts characters such as "²" that ``int()`` rejects,
+    and Python refuses to convert strings over 4300 digits: both used to crash
+    handlers. Only ASCII digits, at most 15 of them, are accepted here.
+    """
+    return int(text) if _UINT.fullmatch(text) else None
 
 
 class Responder(Protocol):

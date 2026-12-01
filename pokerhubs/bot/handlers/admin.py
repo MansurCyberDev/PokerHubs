@@ -11,7 +11,7 @@ import logging
 from ...db.store import InsufficientChips
 from ...i18n import t
 from ...services.tables import UserError, esc
-from ..context import App, Ctx
+from ..context import App, Ctx, as_uint
 
 log = logging.getLogger(__name__)
 PAGE = 10
@@ -58,7 +58,7 @@ async def on_admin(app: App, ctx: Ctx, parts: list[str]) -> None:
         s = await store.stats()
         await ctx.show(ctx.t("admin.stats", **s), [_back(ctx)])
     elif screen == "users":
-        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        page = min(as_uint(parts[2]) or 0, 10**6) if len(parts) > 2 else 0
         total = await store.count_players()
         rows = await store.list_players(page * PAGE, PAGE)
         lines = [ctx.t("admin.users_title", total=total, page=page + 1)] + [_player_line(p) for p in rows]
@@ -79,10 +79,10 @@ async def on_admin(app: App, ctx: Ctx, parts: list[str]) -> None:
             buttons.append([(ctx.t("admin.btn.stop_table", id=sess.table_id), f"a:stop:{sess.table_id}")])
         buttons.append(_back(ctx))
         await ctx.show("\n".join(lines), buttons)
-    elif screen == "stop" and len(parts) > 2 and parts[2].isdigit():
+    elif screen == "stop" and len(parts) > 2 and as_uint(parts[2]) is not None:
         await ctx.show(ctx.t("admin.stop_confirm", id=parts[2]),
                        [[(ctx.t("btn.confirm"), f"a:stopyes:{parts[2]}"), (ctx.t("btn.back"), "a:tables")]])
-    elif screen == "stopyes" and len(parts) > 2 and parts[2].isdigit():
+    elif screen == "stopyes" and len(parts) > 2 and as_uint(parts[2]) is not None:
         table_id = int(parts[2])
         await app.tables.end_table(table_id, ctx.user_id, is_admin=True)
         await store.admin_log(ctx.user_id, "stop_table", str(table_id))
@@ -148,9 +148,12 @@ async def _broadcast(app: App, admin_id: int, lang: str, text: str) -> None:
 # ------------------------------------------------------------- commands
 def _int_arg(args: list[str], i: int) -> int:
     try:
-        return int(args[i])
+        value = int(args[i])
     except (IndexError, ValueError):
         raise UserError("admin.usage")
+    if abs(value) >= 2**62:  # would not fit an SQLite integer
+        raise UserError("admin.usage")
+    return value
 
 
 async def cmd_find(app: App, ctx: Ctx, args: list[str]) -> None:

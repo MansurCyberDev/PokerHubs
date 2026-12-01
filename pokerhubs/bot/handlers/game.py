@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ...services.tables import UserError
-from ..context import App, Ctx
+from ..context import App, Ctx, as_uint
 
 
 async def cmd_game(app: App, ctx: Ctx, args: list[str]) -> None:
@@ -46,12 +46,14 @@ async def cmd_endgame(app: App, ctx: Ctx, args: list[str]) -> None:
 
 async def on_table(app: App, ctx: Ctx, parts: list[str]) -> None:
     """t:<table>:<cmd>[:arg] — lobby buttons in the group."""
-    if len(parts) < 3 or not parts[1].isdigit():
+    table_id = as_uint(parts[1]) if len(parts) >= 3 else None
+    if table_id is None:
         raise UserError("error.outdated")
-    table_id, cmd = int(parts[1]), parts[2]
+    cmd = parts[2]
     mgr = app.tables
-    if cmd == "j" and len(parts) == 4 and parts[3].isdigit():
-        await mgr.join(table_id, ctx.user, int(parts[3]))
+    buyin = as_uint(parts[3]) if cmd == "j" and len(parts) == 4 else None
+    if buyin is not None:
+        await mgr.join(table_id, ctx.user, buyin)
         await ctx.answer(ctx.t("table.joined_toast"))
     elif cmd == "leave":
         session = mgr.sessions.get(table_id)
@@ -77,16 +79,18 @@ async def on_table(app: App, ctx: Ctx, parts: list[str]) -> None:
 
 async def on_game(app: App, ctx: Ctx, parts: list[str]) -> None:
     """g:<table>:<hand_no>:<seq>:<code>[:amount] — action buttons in DM."""
-    if len(parts) < 5 or not all(p.isdigit() for p in parts[1:4]):
+    nums = [n for n in (as_uint(p) for p in parts[1:4]) if n is not None]
+    if len(parts) < 5 or len(nums) != 3:
         raise UserError("error.outdated")
-    amount = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
-    info = await app.tables.act(ctx.user_id, int(parts[1]), int(parts[2]), int(parts[3]), parts[4], amount)
+    amount = (as_uint(parts[5]) or 0) if len(parts) > 5 else 0
+    table_id, hand_no, seq = nums
+    info = await app.tables.act(ctx.user_id, table_id, hand_no, seq, parts[4], amount)
     await ctx.answer(ctx.t(info) if info else "")
 
 
 async def on_private_number(app: App, ctx: Ctx, text: str) -> bool:
     """A number typed in DM after "custom amount". Returns True if it was consumed."""
-    cleaned = text.strip().replace(" ", "")
-    if not cleaned.isdigit():
+    amount = as_uint(text.strip().replace(" ", ""))
+    if amount is None:
         return False
-    return await app.tables.custom_amount(ctx.user_id, int(cleaned))
+    return await app.tables.custom_amount(ctx.user_id, amount)

@@ -319,7 +319,13 @@ class HandEngine:
         if seat.folded or seat.all_in:
             return
         if i == self.current:
-            self.act(user_id, Action.FOLD)
+            # Not ``act(FOLD)``: a player who leaves while checking is free must
+            # still be folded (the fold button is hidden then, not the right to leave).
+            seat.folded = True
+            seat.acted_level = self.raise_counter
+            self.pending.discard(i)
+            self._log(i, Action.FOLD, 0)
+            self._advance(i)
             return
         seat.folded = True
         self.pending.discard(i)

@@ -78,6 +78,7 @@ class TableSession:
     hand_no: int = 0
     seq: int = 0
     button_user: int | None = None
+    button_seat_no: int = -1  # remembered so the button moves on correctly after its player leaves
     lobby_msg: int | None = None
     log_msg: int | None = None
     log_lines: list[str] = field(default_factory=list)
@@ -387,9 +388,11 @@ class TableManager:
             else:
                 button = (ids.index(session.button_user) + 1) % len(players)
         else:  # previous button left: next seat clockwise after their seat number
-            prev_no = session.seats[session.button_user].seat_no if session.button_user in session.seats else -1
+            prev_no = session.seats[session.button_user].seat_no if session.button_user in session.seats \
+                else session.button_seat_no
             button = next((i for i, p in enumerate(players) if p.seat_no > prev_no), 0)
         session.button_user = ids[button]
+        session.button_seat_no = players[button].seat_no
         session.engine = HandEngine([(p.user_id, p.name, p.stack) for p in players], button,
                                     session.small_blind, session.big_blind)
         session.hand_no += 1
