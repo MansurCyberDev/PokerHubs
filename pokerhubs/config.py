@@ -37,6 +37,9 @@ class Settings:
     health_port: int = 8080
     starting_balance: int = 1000
     daily_bonus: int = 500
+    daily_gold: int = 20
+    # Sell cosmetic-only gold for Telegram Stars. Off unless the owner turns it on.
+    stars_gold: bool = False
     default_small_blind: int = 10
     default_big_blind: int = 20
     turn_seconds: int = 45
@@ -69,6 +72,8 @@ class Settings:
             health_port=_int(env, "POKER_HEALTH_PORT", 8080, 0, 65535),
             starting_balance=_int(env, "POKER_STARTING_STACK", 1000, 0),
             daily_bonus=_int(env, "POKER_DAILY_BONUS", 500, 0),
+            daily_gold=_int(env, "POKER_DAILY_GOLD", 20, 0, 10**6),
+            stars_gold=env.get("POKER_STARS_GOLD", "0").strip().lower() in ("1", "true", "yes"),
             default_small_blind=sb,
             default_big_blind=bb,
             turn_seconds=_int(env, "POKER_TURN_TIME", 45, 10, 600),

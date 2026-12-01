@@ -1,4 +1,20 @@
-"""Private-chat menu: onboarding, profile, history, leaderboard, bonus, shop, language, help, support."""
+"""Private-chat menu: onboarding, profile, history, leaderboard, bonus, shop, settings, support.
+
+Menu map (callback data in brackets):
+
+    Main [m:main]
+      ▶️ Play [m:play]                      (green, the one main action)
+      🎁 Bonus [m:bonus]  · 🛒 Shop [m:shop] (bonus is blue while it can be claimed)
+      👤 Profile [m:profile] · 🏆 Top [m:top]
+      ⚙️ Settings [m:settings]
+
+    Profile  -> 📜 History [m:history]
+    Shop     -> 💎 Get gold [m:gold] · 🃏 Cards [s:cat:c] · 🟩 Tables [s:cat:t]
+    Settings -> language toggle [l:<code>:set] · 📖 Rules · ❓ Help · 🆘 Support · 🔒 Privacy
+
+Old callback data (m:lang, m:rules, m:help, ...) keeps working for buttons
+still sitting in users' chats.
+"""
 
 from __future__ import annotations
 
@@ -9,23 +25,25 @@ from ...core.cards import format_cards, parse_cards
 from ...i18n import LANGS
 from ...rendering.images import render_menu
 from ...services.tables import esc
-from ...skins import CARD_SKINS, TABLE_SKINS, skin_name
+from ...skins import BEST_PACK, CARD_SKINS, GOLD_PACKS, TABLE_SKINS, skin_name
 from ..context import App, Ctx
 
 
-def back_row(ctx: Ctx) -> list:
+def back_row(ctx: Ctx, parent: str = "") -> list:
+    """Bottom row: ⬅️ back to the parent screen (if any) and 🏠 to the main menu."""
+    if parent:
+        return [(ctx.t("btn.back"), f"m:{parent}"), (ctx.t("btn.menu"), "m:main")]
     return [(ctx.t("btn.menu"), "m:main")]
 
 
-def main_buttons(ctx: Ctx) -> list:
-    """Arrange the Telegram keyboard like the reference menu: one primary action, then paired tiles."""
+def main_buttons(ctx: Ctx, bonus_ready: bool = False) -> list:
+    """Six buttons: one coloured main action, the daily bonus (coloured while it waits), then pairs."""
+    bonus = (ctx.t("menu.bonus_ready"), "m:bonus", "primary") if bonus_ready else (ctx.t("menu.bonus"), "m:bonus")
     return [
-        [(ctx.t("menu.play"), "m:play")],
+        [(ctx.t("menu.play"), "m:play", "success")],
+        [bonus, (ctx.t("menu.shop"), "m:shop")],
         [(ctx.t("menu.profile"), "m:profile"), (ctx.t("menu.top"), "m:top")],
-        [(ctx.t("menu.bonus"), "m:bonus"), (ctx.t("menu.shop"), "m:shop")],
-        [(ctx.t("menu.history"), "m:history"), (ctx.t("menu.rules"), "m:rules")],
-        [(ctx.t("menu.language"), "m:lang"), (ctx.t("menu.help"), "m:help")],
-        [(ctx.t("menu.support"), "m:support")],
+        [(ctx.t("menu.settings"), "m:settings")],
     ]
 
 
@@ -57,7 +75,7 @@ async def show_main(app: App, ctx: Ctx) -> None:
         chips_label=chip_label, gold_label=gold_label, note=note, seated=seated,
     )
     caption = f'{ctx.t("menu.title")} · {ctx.t("menu.balance", chips=balance, gold=gold)}'
-    await ctx.show_photo(image, caption, main_buttons(ctx))
+    await ctx.show_photo(image, caption, main_buttons(ctx, player is not None and app.store.bonus_ready(player)))
 
 
 async def cmd_menu(app: App, ctx: Ctx, args: list[str]) -> None:
@@ -83,7 +101,7 @@ async def show_profile(app: App, ctx: Ctx) -> None:
                          gold=p["gold"], played=played, won=won, rate=rate, winnings=p["total_winnings"] or 0,
                          biggest=p["biggest_win"] or 0, card=skin_name("card", p["card_skin"], ctx.lang),
                          table=skin_name("table", p["table_skin"], ctx.lang)),
-                   [back_row(ctx)])
+                   [[(ctx.t("menu.history"), "m:history")], back_row(ctx)])
 
 
 def _history_line(ctx: Ctx, row: dict) -> str:
@@ -104,7 +122,7 @@ async def show_history(app: App, ctx: Ctx) -> None:
         text = ctx.t("history.empty")
     else:
         text = "\n".join([ctx.t("history.title")] + [_history_line(ctx, r) for r in rows])
-    await ctx.show(text, [back_row(ctx)])
+    await ctx.show(text, [back_row(ctx, "profile")])
 
 
 async def show_top(app: App, ctx: Ctx) -> None:
@@ -130,28 +148,32 @@ async def claim_bonus(app: App, ctx: Ctx) -> None:
     p = await app.store.get_player(ctx.user_id)
     if granted:
         text = ctx.t("bonus.granted", chips=value, balance=p["current_balance"] if p else 0)
+        if app.store.daily_gold:
+            text += "\n" + ctx.t("bonus.gold", gold=app.store.daily_gold, total=p["gold"] if p else 0)
     else:
         text = ctx.t("bonus.wait", left=_duration(ctx, value))
-    await ctx.show(text, [back_row(ctx)])
+    await ctx.show(text, [[(ctx.t("menu.play"), "m:play", "success")], back_row(ctx)])
 
 
 # ------------------------------------------------------------------ shop
-def _shop_buttons(ctx: Ctx, p: dict) -> list:
-    owned_cards = json.loads(p["owned_skins"] or '["classic"]')
-    owned_tables = json.loads(p["owned_table_skins"] or '["classic"]')
+def _owned(p: dict, kind: str) -> list:
+    return json.loads((p["owned_skins"] if kind == "c" else p["owned_table_skins"]) or '["classic"]')
+
+
+def _catalog_buttons(ctx: Ctx, p: dict, kind: str) -> list:
+    catalog, active = (CARD_SKINS, p["card_skin"]) if kind == "c" else (TABLE_SKINS, p["table_skin"])
+    owned = _owned(p, kind)
     rows = []
-    for kind, catalog, owned, active in (("c", CARD_SKINS, owned_cards, p["card_skin"]),
-                                         ("t", TABLE_SKINS, owned_tables, p["table_skin"])):
-        for item_id, item in catalog.items():
-            name = item["name"].get(ctx.lang, item["name"]["ru"])
-            if item_id == active:
-                label = f"✅ {name}"
-            elif item_id in owned:
-                label = f"▫️ {name}"
-            else:
-                label = f"{name} · {item['price']} 🪙"
-            rows.append([(label, f"s:{kind}:{item_id}")])
-    rows.append(back_row(ctx))
+    for item_id, item in catalog.items():
+        name = item["name"].get(ctx.lang, item["name"]["ru"])
+        if item_id == active:
+            label = f"✅ {name}"
+        elif item_id in owned:
+            label = f"▫️ {name}"
+        else:
+            label = f"{name} · {item['price']} 🪙"
+        rows.append([(label, f"s:{kind}:{item_id}")])
+    rows.append(back_row(ctx, "shop"))
     return rows
 
 
@@ -159,12 +181,90 @@ async def show_shop(app: App, ctx: Ctx) -> None:
     p = await app.store.get_player(ctx.user_id)
     if p is None:
         return
-    await ctx.show(ctx.t("shop.title", gold=p["gold"], per_win=app.store.win_gold), _shop_buttons(ctx, p))
+    await ctx.show(ctx.t("shop.title", gold=p["gold"], card=skin_name("card", p["card_skin"], ctx.lang),
+                         table=skin_name("table", p["table_skin"], ctx.lang)),
+                   [[(ctx.t("shop.get_gold"), "m:gold", "success")],
+                    [(ctx.t("shop.cards"), "s:cat:c"), (ctx.t("shop.tables"), "s:cat:t")],
+                    back_row(ctx)])
+
+
+async def show_catalog(app: App, ctx: Ctx, kind: str) -> None:
+    p = await app.store.get_player(ctx.user_id)
+    if p is None:
+        return
+    title = ctx.t("shop.cards_title" if kind == "c" else "shop.tables_title", gold=p["gold"])
+    await ctx.show(title, _catalog_buttons(ctx, p, kind))
+
+
+async def show_gold(app: App, ctx: Ctx) -> None:
+    """How to get gold: free ways first, Telegram Stars packs only if the owner enabled them."""
+    p = await app.store.get_player(ctx.user_id)
+    if p is None:
+        return
+    lines = [ctx.t("gold.title", gold=p["gold"]),
+             ctx.t("gold.free", per_win=app.store.win_gold, daily=app.store.daily_gold)]
+    rows: list = []
+    if app.settings.stars_gold:
+        lines.append(ctx.t("gold.stars"))
+        for pack_id, pack in GOLD_PACKS.items():
+            label = ctx.t("gold.pack", gold=pack["gold"], stars=pack["stars"])
+            rows.append([(label + (" 🔥" if pack_id == BEST_PACK else ""), f"s:stars:{pack_id}",
+                          "primary" if pack_id == BEST_PACK else "")])
+    else:
+        lines.append(ctx.t("gold.no_sale"))
+    rows.append([(ctx.t("menu.bonus"), "m:bonus"), (ctx.t("menu.play"), "m:play")])
+    rows.append(back_row(ctx, "shop"))
+    await ctx.show("\n\n".join(lines), rows)
+
+
+def _stars_payload(user_id: int, pack_id: str) -> str:
+    return f"gold:{pack_id}:{user_id}"
+
+
+def check_stars_payment(app: App, user_id: int, payload: str, currency: str, amount: int) -> str:
+    """Validate a Stars payment before Telegram charges it. Returns '' if fine, else an i18n key."""
+    if not app.settings.stars_gold:
+        return "gold.sale_off"
+    parts = payload.split(":")
+    if len(parts) != 3 or parts[0] != "gold" or parts[1] not in GOLD_PACKS or parts[2] != str(user_id):
+        return "error.outdated"
+    if currency != "XTR" or amount != GOLD_PACKS[parts[1]]["stars"]:
+        return "error.outdated"
+    return ""
+
+
+async def on_stars_paid(app: App, ctx: Ctx, payload: str, charge_id: str, currency: str, amount: int) -> None:
+    """Credit gold after a successful Stars payment (Telegram may resend the update: idempotent)."""
+    parts = payload.split(":")
+    pack = GOLD_PACKS.get(parts[1]) if len(parts) == 3 and parts[0] == "gold" else None
+    if pack is None or currency != "XTR" or amount != pack["stars"] or parts[2] != str(ctx.user_id):
+        # Paid, but not for something we sell at this price: never keep the money silently.
+        await app.store.record_error("stars", f"unexpected payment {ctx.user_id} {payload} {amount} {charge_id}")
+        await ctx.reply(ctx.t("gold.paid_unknown"), [back_row(ctx)])
+        return
+    await app.store.credit_stars_gold(ctx.user_id, pack["gold"], charge_id)
+    p = await app.store.get_player(ctx.user_id)
+    await ctx.reply(ctx.t("gold.paid", gold=pack["gold"], total=p["gold"] if p else pack["gold"]),
+                    [[(ctx.t("shop.title_btn"), "m:shop", "success")], back_row(ctx)])
 
 
 async def on_shop(app: App, ctx: Ctx, parts: list[str]) -> None:
-    # s:<c|t>:<id>  -> equip if owned, otherwise confirm purchase
+    # s:cat:<c|t>      -> list cards or tables
+    # s:stars:<pack>   -> send a Telegram Stars invoice for a gold pack
+    # s:<c|t>:<id>     -> equip if owned, otherwise confirm purchase
     # s:buy:<c|t>:<id> -> buy
+    if len(parts) >= 3 and parts[1] == "cat" and parts[2] in ("c", "t"):
+        await show_catalog(app, ctx, parts[2])
+        return
+    if len(parts) >= 3 and parts[1] == "stars":
+        pack = GOLD_PACKS.get(parts[2])
+        if not app.settings.stars_gold or pack is None or not ctx.private:
+            await ctx.answer(ctx.t("gold.sale_off"), alert=True)
+            return
+        await ctx.answer()
+        await ctx.invoice(ctx.t("gold.invoice_title", gold=pack["gold"]), ctx.t("gold.invoice_text"),
+                          _stars_payload(ctx.user_id, parts[2]), pack["stars"])
+        return
     if len(parts) >= 4 and parts[1] == "buy":
         kind, item_id = parts[2], parts[3]
         buy = True
@@ -182,29 +282,50 @@ async def on_shop(app: App, ctx: Ctx, parts: list[str]) -> None:
     p = await app.store.get_player(ctx.user_id)
     if p is None:
         return
-    owned = json.loads((p["owned_skins"] if kind == "c" else p["owned_table_skins"]) or '["classic"]')
     name = skin_name(full_kind, item_id, ctx.lang)
-    if item_id in owned:
+    if item_id in _owned(p, kind):
         await app.store.equip_cosmetic(ctx.user_id, full_kind, item_id)
         await ctx.answer(ctx.t("shop.equipped", item=name))
-        await show_shop(app, ctx)
+        await show_catalog(app, ctx, kind)
         return
     price = catalog[item_id]["price"]
     if not buy:
+        if p["gold"] < price:
+            await ctx.show(ctx.t("shop.need_gold", item=name, price=price, gold=p["gold"], missing=price - p["gold"]),
+                           [[(ctx.t("shop.get_gold"), "m:gold", "success")],
+                            [(ctx.t("btn.back"), f"s:cat:{kind}"), (ctx.t("btn.menu"), "m:main")]])
+            return
         await ctx.show(ctx.t("shop.confirm", item=name, price=price, gold=p["gold"]),
-                       [[(ctx.t("btn.buy"), f"s:buy:{kind}:{item_id}"), (ctx.t("btn.back"), "m:shop")]])
+                       [[(ctx.t("btn.buy"), f"s:buy:{kind}:{item_id}", "success"), (ctx.t("btn.back"), f"s:cat:{kind}")]])
         return
     outcome = await app.store.buy_cosmetic(ctx.user_id, full_kind, item_id, price)
     if outcome == "no_gold":
         await ctx.answer(ctx.t("shop.no_gold", price=price, gold=p["gold"]), alert=True)
     else:
         await ctx.answer(ctx.t("shop.bought", item=name))
-    await show_shop(app, ctx)
+    await show_catalog(app, ctx, kind)
 
 
-# ------------------------------------------------------------- language
+# ------------------------------------------------------------- settings
+LANG_LABELS = {"ru": "🇷🇺 Русский", "en": "🇬🇧 English"}
+
+
+def _lang_row(ctx: Ctx, suffix: str = "") -> list:
+    return [((f"✅ {label}" if code == ctx.lang else label), f"l:{code}{suffix}") for code, label in LANG_LABELS.items()]
+
+
+async def show_settings(app: App, ctx: Ctx) -> None:
+    """Language, rules, help, support and privacy in one place instead of five main-menu buttons."""
+    await ctx.show(ctx.t("settings.title"), [
+        _lang_row(ctx, ":set"),
+        [(ctx.t("menu.rules"), "m:rules"), (ctx.t("menu.help"), "m:help")],
+        [(ctx.t("menu.support"), "m:support"), (ctx.t("menu.privacy"), "m:privacy")],
+        back_row(ctx),
+    ])
+
+
 async def show_language(app: App, ctx: Ctx) -> None:
-    await ctx.show(ctx.t("lang.choose"), [[("🇷🇺 Русский", "l:ru"), ("🇬🇧 English", "l:en")], back_row(ctx)])
+    await ctx.show(ctx.t("lang.choose"), [_lang_row(ctx, ":set"), back_row(ctx, "settings")])
 
 
 async def on_language(app: App, ctx: Ctx, parts: list[str]) -> None:
@@ -215,7 +336,10 @@ async def on_language(app: App, ctx: Ctx, parts: list[str]) -> None:
     await app.store.set_language(ctx.user_id, lang)
     ctx.lang = lang
     await ctx.answer(ctx.t("lang.saved"))
-    await show_main(app, ctx)
+    if len(parts) > 2 and parts[2] == "set":
+        await show_settings(app, ctx)  # chosen in Settings: stay there
+    else:
+        await show_main(app, ctx)  # chosen on the welcome screen: go to the menu
 
 
 async def cmd_language(app: App, ctx: Ctx, args: list[str]) -> None:
@@ -227,15 +351,15 @@ async def cmd_language(app: App, ctx: Ctx, args: list[str]) -> None:
 
 # ---------------------------------------------------------- static text
 async def show_rules(app: App, ctx: Ctx) -> None:
-    await ctx.show(ctx.t("rules.text", turn=app.settings.turn_seconds), [back_row(ctx)])
+    await ctx.show(ctx.t("rules.text", turn=app.settings.turn_seconds), [back_row(ctx, "settings")])
 
 
 async def show_help(app: App, ctx: Ctx) -> None:
-    await ctx.show(ctx.t("help.text", bot=app.bot_username), [back_row(ctx)])
+    await ctx.show(ctx.t("help.text", bot=app.bot_username), [back_row(ctx, "settings")])
 
 
 async def show_privacy(app: App, ctx: Ctx) -> None:
-    await ctx.show(ctx.t("privacy.text"), [back_row(ctx)])
+    await ctx.show(ctx.t("privacy.text"), [back_row(ctx, "settings")])
 
 
 async def cmd_help(app: App, ctx: Ctx, args: list[str]) -> None:
@@ -268,6 +392,20 @@ async def cmd_history(app: App, ctx: Ctx, args: list[str]) -> None:
 
 async def cmd_shop(app: App, ctx: Ctx, args: list[str]) -> None:
     await show_shop(app, ctx)
+
+
+async def cmd_settings(app: App, ctx: Ctx, args: list[str]) -> None:
+    await show_settings(app, ctx)
+
+
+async def cmd_paysupport(app: App, ctx: Ctx, args: list[str]) -> None:
+    """Required by Telegram for bots that accept Stars: how to get help with a payment."""
+    if not ctx.private:
+        await ctx.reply(ctx.t("support.dm_only"),
+                        [[(ctx.t("btn.open_dm"), f"url:https://t.me/{app.bot_username}?start=menu")]])
+        return
+    app.pending_input[ctx.user_id] = "issue"
+    await ctx.show(ctx.t("paysupport.text"), [[(ctx.t("btn.cancel"), "m:cancel")]])
 
 
 # -------------------------------------------------------------- support
@@ -303,7 +441,7 @@ async def submit_issue(app: App, ctx: Ctx, text: str) -> None:
 SCREENS = {
     "main": show_main, "play": show_play, "profile": show_profile, "history": show_history, "top": show_top,
     "bonus": claim_bonus, "shop": show_shop, "lang": show_language, "rules": show_rules, "help": show_help,
-    "support": show_support, "privacy": show_privacy,
+    "support": show_support, "privacy": show_privacy, "settings": show_settings, "gold": show_gold,
 }
 
 

@@ -77,19 +77,23 @@ async def test_daily_bonus_once_per_day_from_db(app, store):
 
 async def test_every_menu_screen_renders(app):
     await cmd(app, 1, "/start")
-    for screen in ("main", "play", "profile", "history", "top", "shop", "lang", "rules", "help", "privacy", "support"):
+    for screen in ("main", "play", "profile", "history", "top", "shop", "lang", "rules", "help", "privacy", "support",
+                   "settings", "gold"):
+        app.limiter = RateLimiter()  # more screens than the per-user rate limit allows in 10 s
         r = await press(app, 1, f"m:{screen}")
         assert r.last_text and "{" not in r.last_text, screen
 
 
 async def test_shop_is_gold_only_and_needs_confirmation(app, store):
     await cmd(app, 1, "/start")
-    r = await press(app, 1, "s:t:red")
-    assert "100" in r.last_text and ("🛒 Купить", "s:buy:t:red") in r.last_buttons
+    r = await press(app, 1, "s:t:red")  # no gold yet: show what is missing and where to get it
+    assert "100" in r.last_text and ("💎 Получить золото", "m:gold") in r.last_buttons
     r = await press(app, 1, "s:buy:t:red")
     assert r.answers and r.answers[0][1] is True  # not enough gold: alert
     async with store.db.tx() as conn:
         await store._wallet(conn, 1, 120, "test_gold", "1", currency="gold")
+    r = await press(app, 1, "s:t:red")
+    assert ("🛒 Купить", "s:buy:t:red") in r.last_buttons and r.style_of("s:buy:t:red") == "success"
     await press(app, 1, "s:buy:t:red")
     p = await store.get_player(1)
     assert p["gold"] == 20 and p["table_skin"] == "red" and p["current_balance"] == 1000  # chips untouched
@@ -308,6 +312,13 @@ async def test_admin_cannot_ban_admin(app):
 
 
 # ------------------------------------------------------------- adapters
+def test_markup_passes_button_style_to_telegram():
+    m = markup([[("Play", "m:play", "success"), ("Odd", "m:x", "rainbow")]])
+    play, odd = m.inline_keyboard[0]
+    assert play.to_dict()["style"] == "success"
+    assert "style" not in odd.to_dict()  # unknown styles are dropped, not sent to Telegram
+
+
 def test_markup_builds_url_and_callback_buttons():
     m = markup([[("A", "m:main"), ("B", "url:https://t.me/x")]])
     a, b = m.inline_keyboard[0]

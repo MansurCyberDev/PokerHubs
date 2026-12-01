@@ -67,11 +67,13 @@ class SeatRow:
 
 
 class Store:
-    def __init__(self, db: Database, starting_balance: int = 1000, daily_bonus: int = 500, win_gold: int = 5):
+    def __init__(self, db: Database, starting_balance: int = 1000, daily_bonus: int = 500, win_gold: int = 5,
+                 daily_gold: int = 20):
         self.db = db
         self.starting_balance = starting_balance
         self.daily_bonus = daily_bonus
         self.win_gold = win_gold
+        self.daily_gold = daily_gold
 
     # ================================================================ wallet
     async def _wallet(self, conn: aiosqlite.Connection, user_id: int, delta: int, kind: str, ref: str,
@@ -165,7 +167,7 @@ class Store:
 
     # ================================================================ bonus
     async def claim_daily_bonus(self, user_id: int, now: datetime | None = None) -> tuple[bool, int]:
-        """Fixed free chips once per 24 h. Returns (granted, amount_or_seconds_left)."""
+        """Fixed free chips (and a little gold) once per 24 h. Returns (granted, amount_or_seconds_left)."""
         now = now or utcnow()
         cutoff = iso(now - timedelta(hours=24))
         async with self.db.tx() as conn:
@@ -175,6 +177,8 @@ class Store:
             )
             if cur.rowcount == 1:
                 await self._wallet(conn, user_id, self.daily_bonus, "daily_bonus", iso(now))
+                if self.daily_gold:
+                    await self._wallet(conn, user_id, self.daily_gold, "daily_bonus", iso(now), currency="gold")
                 return True, self.daily_bonus
             row = await (await conn.execute("SELECT last_bonus FROM players WHERE user_id = ?", (user_id,))).fetchone()
         if row is None:
@@ -183,7 +187,28 @@ class Store:
         left = int((last + timedelta(hours=24) - now).total_seconds())
         return False, max(1, left)
 
+    def bonus_ready(self, player: dict, now: datetime | None = None) -> bool:
+        """True if the daily bonus can be claimed now (used to highlight the menu button)."""
+        last = player.get("last_bonus")
+        if not last:
+            return True
+        try:
+            return datetime.fromisoformat(last) + timedelta(hours=24) <= (now or utcnow())
+        except ValueError:
+            return True
+
     # ================================================================ shop
+    async def credit_stars_gold(self, user_id: int, gold: int, charge_id: str) -> bool:
+        """Credit gold bought with Telegram Stars. Idempotent per charge id; False if already credited."""
+        try:
+            async with self.db.tx() as conn:
+                await self._wallet(conn, user_id, gold, "stars_gold", charge_id, currency="gold")
+        except StoreError as exc:
+            if "duplicate" in str(exc):
+                return False
+            raise
+        return True
+
     async def buy_cosmetic(self, user_id: int, kind: str, item_id: str, price: int) -> str:
         """Buy a card/table skin with gold. Returns 'bought' | 'owned' | 'no_gold'."""
         owned_col, active_col = ("owned_skins", "card_skin") if kind == "card" else ("owned_table_skins", "table_skin")

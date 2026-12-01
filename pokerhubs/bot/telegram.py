@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, LinkPreviewOptions, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
@@ -17,6 +17,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    PreCheckoutQueryHandler,
     filters,
 )
 
@@ -28,11 +29,13 @@ from ..rendering import images
 from ..services.notifier import Buttons
 from ..services.tables import TableManager
 from .context import App, Ctx
+from .handlers import menu
 from .health import HealthServer
 from .router import COMMANDS, PUBLIC_COMMANDS, dispatch_callback, dispatch_command, dispatch_private_text
 
 log = logging.getLogger(__name__)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+BUTTON_STYLES = frozenset({"primary", "success", "danger"})
 
 
 def markup(buttons: Buttons | None) -> InlineKeyboardMarkup | None:
@@ -41,11 +44,15 @@ def markup(buttons: Buttons | None) -> InlineKeyboardMarkup | None:
     rows = []
     for row in buttons:
         out = []
-        for label, data in row:
+        for button in row:
+            label, data = button[0], button[1]
+            style = button[2] if len(button) > 2 else ""
+            # Bot API 9.4 "style" is newer than PTB 22.2, so it travels as an extra API field.
+            extra = {"style": style} if style in BUTTON_STYLES else None
             if data.startswith("url:"):
-                out.append(InlineKeyboardButton(label, url=data[4:]))
+                out.append(InlineKeyboardButton(label, url=data[4:], api_kwargs=extra))
             else:
-                out.append(InlineKeyboardButton(label, callback_data=data[:64]))
+                out.append(InlineKeyboardButton(label, callback_data=data[:64], api_kwargs=extra))
         if out:
             rows.append(out)
     return InlineKeyboardMarkup(rows) if rows else None
@@ -104,6 +111,15 @@ class TelegramNotifier:
             return None
         return msg.message_id if msg else None
 
+    async def send_invoice(self, chat_id: int, title: str, description: str, payload: str, stars: int) -> None:
+        """Digital goods inside Telegram are paid in Stars: currency XTR and an empty provider token."""
+        try:
+            await self._call(self.bot.send_invoice, chat_id, title=title[:32], description=description[:255],
+                             payload=payload, provider_token="", currency="XTR",
+                             prices=[LabeledPrice(title[:32], stars)])
+        except BadRequest as exc:
+            log.warning("invoice to %s failed: %s", chat_id, exc)
+
     async def delete(self, chat_id: int, message_id: int) -> None:
         try:
             await self._call(self.bot.delete_message, chat_id, message_id)
@@ -156,6 +172,9 @@ class UpdateResponder:
         except TelegramError as exc:  # too old query etc. — harmless
             log.debug("answer failed: %s", exc)
 
+    async def invoice(self, title: str, description: str, payload: str, stars: int) -> None:
+        await self.app.notifier.send_invoice(self._chat_id, title, description, payload, stars)  # type: ignore[attr-defined]
+
 
 def build_ctx(app: App, update: Update) -> Ctx | None:
     user = update.effective_user
@@ -205,6 +224,45 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await dispatch_private_text(app, ctx, msg.text)
 
 
+async def on_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Telegram asks us to confirm a Stars payment before charging; we have 10 seconds."""
+    app = _app(context)
+    query = update.pre_checkout_query
+    if query is None:
+        return
+    lang = "en" if (query.from_user.language_code or "").startswith("en") else "ru"
+    try:
+        player = await app.store.get_player(query.from_user.id)
+        lang = player["language"] if player and player["language"] in ("ru", "en") else lang
+        problem = menu.check_stars_payment(app, query.from_user.id, query.invoice_payload, query.currency,
+                                           query.total_amount)
+    except Exception:
+        log.exception("pre-checkout failed")
+        problem = "error.unknown"
+    if problem:
+        await query.answer(ok=False, error_message=t(lang, problem))
+    else:
+        await query.answer(ok=True)
+
+
+async def on_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    app = _app(context)
+    ctx = build_ctx(app, update)
+    msg = update.effective_message
+    if ctx is None or msg is None or msg.successful_payment is None:
+        return
+    pay = msg.successful_payment
+    player = await app.store.ensure_player(ctx.user_id, ctx.username, ctx.first_name)
+    ctx.lang = player["language"] if player["language"] in ("ru", "en") else "ru"
+    try:
+        await menu.on_stars_paid(app, ctx, pay.invoice_payload, pay.telegram_payment_charge_id,
+                                 pay.currency, pay.total_amount)
+    except Exception as exc:  # the money is taken: make sure an admin sees it
+        log.exception("stars payment not credited: %s", pay.telegram_payment_charge_id)
+        await app.store.record_error("stars", f"{ctx.user_id} {pay.telegram_payment_charge_id}: {exc}")
+        await ctx.reply(t(ctx.lang, "error.unknown"))
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("unhandled telegram error", exc_info=context.error)
     app: App | None = context.application.bot_data.get("app")
@@ -225,7 +283,8 @@ async def render(kind: str, **kwargs: Any) -> bytes | None:
 def build_application(settings: Settings) -> Application:
     async def post_init(application: Application) -> None:
         db = await Database(settings.db_path).connect()
-        store = Store(db, starting_balance=settings.starting_balance, daily_bonus=settings.daily_bonus)
+        store = Store(db, starting_balance=settings.starting_balance, daily_bonus=settings.daily_bonus,
+                      daily_gold=settings.daily_gold)
         notifier = TelegramNotifier(application.bot)
         me = await application.bot.get_me()
         tables = TableManager(store, notifier, settings, bot_username=me.username or "", render=render)
@@ -279,6 +338,8 @@ def build_application(settings: Settings) -> Application:
     )
     application.add_handler(CommandHandler(list(COMMANDS), on_command))
     application.add_handler(CallbackQueryHandler(on_callback))
+    application.add_handler(PreCheckoutQueryHandler(on_pre_checkout))
+    application.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, on_successful_payment))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_private_text))
     application.add_error_handler(on_error)
     return application

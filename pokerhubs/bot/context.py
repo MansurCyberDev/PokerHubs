@@ -28,6 +28,8 @@ class Responder(Protocol):
 
     async def answer(self, text: str = "", alert: bool = False) -> None: ...
 
+    async def invoice(self, title: str, description: str, payload: str, stars: int) -> None: ...
+
 
 @dataclass
 class Ctx:
@@ -70,6 +72,10 @@ class Ctx:
 
     async def answer(self, text: str = "", alert: bool = False) -> None:
         await self.responder.answer(text, alert)
+
+    async def invoice(self, title: str, description: str, payload: str, stars: int) -> None:
+        """Send a Telegram Stars invoice (currency XTR) to this chat."""
+        await self.responder.invoice(title, description, payload, stars)
 
 
 class RateLimiter:
@@ -115,6 +121,7 @@ class RecordingResponder:
         self.answers: list[tuple[str, bool]] = []
         self.photos: list[dict] = []
         self.shown: list[tuple[str, Buttons | None]] = []  # replies and edits in order
+        self.invoices: list[dict] = []
 
     async def reply(self, text: str, buttons: Buttons | None = None) -> int | None:
         self.replies.append((text, buttons))
@@ -136,6 +143,9 @@ class RecordingResponder:
             return
         self.answers.append((text, alert))
 
+    async def invoice(self, title: str, description: str, payload: str, stars: int) -> None:
+        self.invoices.append({"title": title, "description": description, "payload": payload, "stars": stars})
+
     @property
     def last_text(self) -> str:
         return self.shown[-1][0] if self.shown else ""
@@ -143,7 +153,16 @@ class RecordingResponder:
     @property
     def last_buttons(self) -> list[tuple[str, str]]:
         rows = self.shown[-1][1] if self.shown else None
-        return [b for row in rows or [] for b in row]
+        return [(b[0], b[1]) for row in rows or [] for b in row]
+
+    def style_of(self, data: str) -> str:
+        """Style of the button with this callback data on the last screen ('' if plain)."""
+        rows = self.shown[-1][1] if self.shown else None
+        for row in rows or []:
+            for b in row:
+                if b[1] == data:
+                    return b[2] if len(b) > 2 else ""
+        return ""
 
     @property
     def all_text(self) -> str:
