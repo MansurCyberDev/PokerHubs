@@ -89,6 +89,7 @@ async def test_stars_pack_sends_an_invoice_in_xtr(app):  # noqa: F811
     _stars_on(app)
     r = await press(app, 1, "m:gold")
     assert "s:stars:m" in _all_data(r) and r.style_of("s:stars:m") == "primary"
+    assert _all_data(r) == ["s:stars:s", "s:stars:m", "s:stars:l", "m:shop"]  # packs and Back only
     r = await press(app, 1, "s:stars:m")
     assert r.invoices == [{"title": "800 золота PokerHubs", "description": r.invoices[0]["description"],
                            "payload": "gold:m:1", "stars": 125}]
