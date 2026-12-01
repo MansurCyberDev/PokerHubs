@@ -1,4 +1,10 @@
-"""Cosmetic items. Bought only with gold, which is earned in play and never sold."""
+"""Cosmetic items, bought only with gold.
+
+Gold is earned in play and from the daily bonus. If the owner enables it
+(POKER_STARS_GOLD=1) gold can also be bought for Telegram Stars. Gold can
+never be turned into chips or back into money: it only changes how cards
+and tables look.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +28,14 @@ TABLE_SKINS: dict[str, dict[str, Any]] = {
     "space": {"name": {"ru": "🌌 Космос", "en": "🌌 Space"}, "price": 2000, "color": "#0a0a2e", "border_style": "neon"},
 }
 DEFAULT_TABLE_SKIN = "classic"
+
+# Telegram Stars packs (only offered when POKER_STARS_GOLD=1). Gold buys cosmetics only.
+GOLD_PACKS: dict[str, dict[str, int]] = {
+    "s": {"gold": 250, "stars": 50},
+    "m": {"gold": 800, "stars": 125},
+    "l": {"gold": 2000, "stars": 250},
+}
+BEST_PACK = "m"
 
 
 def table_skin_info(skin_id: str) -> dict:

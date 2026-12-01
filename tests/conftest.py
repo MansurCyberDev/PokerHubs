@@ -36,7 +36,8 @@ async def db(settings):
 
 @pytest_asyncio.fixture
 async def store(db, settings):
-    return Store(db, starting_balance=settings.starting_balance, daily_bonus=settings.daily_bonus)
+    return Store(db, starting_balance=settings.starting_balance, daily_bonus=settings.daily_bonus,
+                 daily_gold=settings.daily_gold)
 
 
 @pytest.fixture

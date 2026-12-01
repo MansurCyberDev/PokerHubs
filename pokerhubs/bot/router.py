@@ -30,6 +30,8 @@ COMMANDS: dict[str, Command] = {
     "top": menu.cmd_top,
     "history": menu.cmd_history,
     "shop": menu.cmd_shop,
+    "settings": menu.cmd_settings,
+    "paysupport": menu.cmd_paysupport,
     "language": menu.cmd_language,
     "issue": menu.cmd_issue,
     "game": game.cmd_game,
@@ -59,8 +61,8 @@ CALLBACKS: dict[str, Callback] = {
 ADMIN_COMMANDS = frozenset({"admin", "find", "user", "ban", "unban", "grant", "reply", "broadcast", "stoptable"})
 
 # Public command list for BotFather / set_my_commands (admin commands stay hidden).
-PUBLIC_COMMANDS = ["start", "menu", "game", "leave", "table", "endgame", "profile", "bonus", "top", "history",
-                   "shop", "rules", "help", "language", "issue", "privacy"]
+PUBLIC_COMMANDS = ["start", "menu", "game", "leave", "table", "endgame", "profile", "bonus", "shop", "top",
+                   "history", "settings", "rules", "help", "language", "issue", "privacy", "paysupport"]
 
 
 async def _prepare(app: App, ctx: Ctx) -> bool:

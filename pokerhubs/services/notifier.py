@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-Button = tuple[str, str]  # (label, callback_data) or (label, "url:https://...")
+# (label, callback_data) or (label, "url:https://..."), optionally with a third item:
+# a Bot API button style ("primary" | "success" | "danger") that colours the button
+# in current Telegram clients. Older clients ignore it and show a normal button.
+Button = tuple[str, str] | tuple[str, str, str]
 Buttons = Sequence[Sequence[Button]]
 
 
