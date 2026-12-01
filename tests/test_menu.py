@@ -21,6 +21,12 @@ async def test_main_menu_is_short_and_highlights_play(app):  # noqa: F811
         assert moved not in data, moved
 
 
+async def test_main_menu_is_text_without_a_picture(app):  # noqa: F811
+    r = await cmd(app, 1, "/menu")
+    assert not r.photos
+    assert "PokerHubs" in r.last_text and "1000" in r.last_text
+
+
 async def test_bonus_button_is_highlighted_only_while_it_can_be_claimed(app):  # noqa: F811
     r = await cmd(app, 1, "/menu")
     assert r.style_of("m:bonus") == "primary"

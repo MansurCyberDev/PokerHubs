@@ -18,12 +18,10 @@ still sitting in users' chats.
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 from ...core.cards import format_cards, parse_cards
 from ...i18n import LANGS
-from ...rendering.images import render_menu
 from ...services.tables import esc
 from ...skins import BEST_PACK, CARD_SKINS, GOLD_PACKS, TABLE_SKINS, skin_name
 from ..context import App, Ctx
@@ -62,20 +60,16 @@ async def cmd_start(app: App, ctx: Ctx, args: list[str]) -> None:
 
 
 async def show_main(app: App, ctx: Ctx) -> None:
+    """Plain-text main menu: title, balance and the buttons (no picture, so it opens instantly)."""
     player = await app.store.get_player(ctx.user_id)
     balance = player["current_balance"] if player else 0
     gold = player["gold"] if player else 0
     seat = app.tables.session_for_user(ctx.user_id)
-    subtitle = ctx.t("menu.subtitle")
-    chip_label, gold_label = (("Фишки", "Золото") if ctx.lang == "ru" else ("Chips", "Gold"))
-    note = ctx.t("menu.virtual_note").replace("<i>", "").replace("</i>", "")
-    seated = ctx.t("menu.seated", stack=seat.seats[ctx.user_id].stack) if seat else ""
-    image = await asyncio.to_thread(
-        render_menu, chips=balance, gold=gold, subtitle=subtitle,
-        chips_label=chip_label, gold_label=gold_label, note=note, seated=seated,
-    )
-    caption = f'{ctx.t("menu.title")} · {ctx.t("menu.balance", chips=balance, gold=gold)}'
-    await ctx.show_photo(image, caption, main_buttons(ctx, player is not None and app.store.bonus_ready(player)))
+    lines = [f'{ctx.t("menu.title")} · {ctx.t("menu.subtitle")}', "", ctx.t("menu.balance", chips=balance, gold=gold)]
+    if seat:
+        lines += ["", ctx.t("menu.seated", stack=seat.seats[ctx.user_id].stack)]
+    lines += ["", ctx.t("menu.virtual_note")]
+    await ctx.show("\n".join(lines), main_buttons(ctx, player is not None and app.store.bonus_ready(player)))
 
 
 async def cmd_menu(app: App, ctx: Ctx, args: list[str]) -> None:
