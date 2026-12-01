@@ -395,3 +395,67 @@ async def test_long_random_session_with_comings_and_goings(manager, store, notif
     await manager.end_table(session.table_id, 1, is_admin=True) if session.status != "closed" else None
     assert await total_chips(store, uids) == 1000 * len(uids)
     assert await store.db.scalar("SELECT COALESCE(SUM(stack),0) FROM seats WHERE status='active'") == 0
+
+
+# ------------------------------------------------------------------ away players
+async def _timeout_now(mgr, session):
+    """Run the current player's turn timeout now (as if the time ran out)."""
+    async with session.lock:
+        await mgr._turn_timed_out(session, session.hand_no, session.seq)
+    await settle(mgr)
+
+
+async def test_two_timeouts_in_a_row_stand_the_player_up(manager, store, notifier):
+    session = await _seat(manager, store, [1, 2, 3], buyin=500)
+    await _start(manager, session)
+    away = _current(session)
+    await _timeout_now(manager, session)  # first timeout: normal auto check/fold
+    assert session.seats[away].timeouts == 1 and not session.seats[away].leaving
+    while session.in_hand or session.hand_no < 2:
+        if not session.in_hand:
+            await settle(manager)
+            continue
+        uid = _current(session)
+        if uid == away:
+            break
+        await _do(manager, uid, _press(notifier, uid, prefer=["k", "c"]))
+        await settle(manager)
+    assert _current(session) == away
+    await _timeout_now(manager, session)  # second timeout in a row: folded and stood up after the hand
+    eng = session.engine
+    if eng is not None and session.in_hand and away in [s.user_id for s in eng.seats]:
+        assert eng.seats[eng.seat_of(away)].folded
+    while session.in_hand and away in session.seats:
+        uid = _current(session)
+        await _do(manager, uid, _press(notifier, uid, prefer=["k", "c"]))
+        await settle(manager)
+    await settle(manager)
+    assert away not in session.seats and away not in manager.by_user
+    assert any("дважды подряд" in m.get("text", "") for m in notifier.to(GROUP))
+    assert await total_chips(store, [1, 2, 3]) == 3000
+    assert (await store.chip_audit())["ok"]
+
+
+async def test_acting_resets_the_timeout_count(manager, store, notifier):
+    session = await _seat(manager, store, [1, 2, 3], buyin=500)
+    await _start(manager, session)
+    uid = _current(session)
+    session.seats[uid].timeouts = 1
+    await _do(manager, uid, _press(notifier, uid, prefer=["c", "k"]))
+    assert session.seats[uid].timeouts == 0
+
+
+async def test_timeout_when_check_is_free_still_stands_up_away_player(manager, store, notifier):
+    session = await _seat(manager, store, [1, 2, 3], buyin=500)
+    await _start(manager, session)
+    eng = session.engine
+    bb = eng.seats[eng.bb_index].user_id
+    while _current(session) != bb:
+        uid = _current(session)
+        await _do(manager, uid, _press(notifier, uid, prefer=["c"]))
+    session.seats[bb].timeouts = 1  # already missed a turn before
+    await _timeout_now(manager, session)
+    assert eng.seats[eng.seat_of(bb)].folded
+    await play_out(manager, notifier, session)
+    assert bb not in session.seats
+    assert (await store.get_player(bb))["current_balance"] == 1000 - 20

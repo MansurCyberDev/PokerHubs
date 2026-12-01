@@ -31,6 +31,9 @@ log = logging.getLogger(__name__)
 BLIND_PRESETS = [(5, 10), (10, 20), (25, 50), (50, 100), (100, 200)]
 MIN_BUYIN_BB = 20
 MAX_BUYIN_BB = 100
+# A player whose turn times out this many times in a row is treated as away:
+# folded and stood up after the hand, with the stack returned to the wallet.
+AFK_TIMEOUTS = 2
 
 
 class UserError(Exception):
@@ -58,6 +61,8 @@ class SeatInfo:
     table_skin: str = DEFAULT_TABLE_SKIN
     leaving: bool = False
     prompt_msg: int | None = None
+    timeouts: int = 0  # consecutive turns that ran out of time
+    away: bool = False  # stood up for being away (AFK_TIMEOUTS timeouts in a row)
 
 
 @dataclass
@@ -520,13 +525,26 @@ class TableManager:
             async with session.lock:
                 if session.timer is asyncio.current_task():
                     session.timer = None
-                if session.status != "running" or session.hand_no != hand_no or session.seq != seq or not session.in_hand:
-                    return
-                uid = session.eng.seats[session.eng.turn].user_id
-                action = session.eng.timeout()
-                await self._after_action(session, uid, action, 0, auto=True)
+                await self._turn_timed_out(session, hand_no, seq)
 
         session.timer = asyncio.create_task(expire())
+
+    async def _turn_timed_out(self, session: TableSession, hand_no: int, seq: int) -> None:
+        """The player to act ran out of time (called under the session lock)."""
+        if session.status != "running" or session.hand_no != hand_no or session.seq != seq or not session.in_hand:
+            return
+        uid = session.eng.seats[session.eng.turn].user_id
+        seat = session.seats.get(uid)
+        if seat is not None:
+            seat.timeouts += 1
+        if seat is not None and seat.timeouts >= AFK_TIMEOUTS:
+            # Away from the table: fold now (even if a check was free) and stand up after the hand.
+            seat.leaving = seat.away = True
+            session.eng.force_fold(uid)
+            action = Action.FOLD
+        else:
+            action = session.eng.timeout()
+        await self._after_action(session, uid, action, 0, auto=True)
 
     async def _clear_prompt(self, session: TableSession, seat: SeatInfo, note: str | None = None) -> None:
         if seat.prompt_msg:
@@ -572,6 +590,7 @@ class TableManager:
                 eng.act(user_id, action, amount)
             except IllegalAction:
                 raise UserError("turn.illegal")
+            seat.timeouts = 0
             await self._after_action(session, user_id, action, amount, auto=False)
             return None
 
@@ -597,6 +616,7 @@ class TableManager:
                 return True
             action = Action.BET if Action.BET in legal.actions else Action.RAISE
             eng.act(user_id, action, amount)
+            seat.timeouts = 0
             await self._after_action(session, user_id, action, amount, auto=False)
             return True
 
@@ -695,7 +715,7 @@ class TableManager:
         # Leavers and busted players stand up between hands.
         for seat in list(session.seats.values()):
             if seat.leaving:
-                await self._stand_up(session, seat, "table.left")
+                await self._stand_up(session, seat, "table.away_left" if seat.away else "table.left")
             elif seat.stack == 0:
                 await self._stand_up(session, seat, "table.busted")
         await self._refresh_lobby(session)
