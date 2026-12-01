@@ -206,8 +206,7 @@ async def show_gold(app: App, ctx: Ctx) -> None:
                           "primary" if pack_id == BEST_PACK else "")])
     else:
         lines.append(ctx.t("gold.no_sale"))
-    rows.append([(ctx.t("menu.bonus"), "m:bonus"), (ctx.t("menu.play"), "m:play")])
-    rows.append(back_row(ctx, "shop"))
+    rows.append([(ctx.t("btn.back"), "m:shop")])
     await ctx.show("\n\n".join(lines), rows)
 
 
