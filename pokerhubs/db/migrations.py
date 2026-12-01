@@ -236,7 +236,19 @@ async def _v3_opening_balances(conn: aiosqlite.Connection) -> None:
         )
 
 
-MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances]
+async def _v4_hand_history_seat(conn: aiosqlite.Connection) -> None:
+    """Link each hand result to the seat it was played from.
+
+    The chip audit used to match hands to a seat by time (second resolution),
+    which miscounted when a player left and sat down again at the same table
+    within the same second.
+    """
+    if "seat_id" not in await _columns(conn, "hand_history"):
+        await conn.execute("ALTER TABLE hand_history ADD COLUMN seat_id INTEGER")
+    await conn.execute("CREATE INDEX IF NOT EXISTS ix_hand_history_seat ON hand_history (seat_id)")
+
+
+MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances, _v4_hand_history_seat]
 LATEST_VERSION = len(MIGRATIONS)
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -142,7 +143,7 @@ class Store:
 
     async def find_player(self, query: str) -> list[dict]:
         q = query.strip().lstrip("@")
-        if q.isdigit():
+        if q.isascii() and q.isdigit() and len(q) <= 18:
             return await self.db.fetchall("SELECT * FROM players WHERE user_id = ?", (int(q),))
         like = f"%{q}%"
         return await self.db.fetchall(
@@ -413,15 +414,15 @@ class Store:
                     (1 if won else 0, max(0, delta), max(0, delta), r.user_id),
                 )
                 await conn.execute(
-                    "INSERT INTO hand_history (chat_id, user_id, hand_data, result, amount, timestamp, hand_id, table_id)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO hand_history (chat_id, user_id, hand_data, result, amount, timestamp, hand_id, table_id,"
+                    " seat_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         chat_id, r.user_id,
                         json.dumps({"hole": [c.code for c in r.hole], "board": summary.get("board", []),
                                     "hand": r.hand.name_key if r.hand else None, "contributed": r.contributed,
                                     "payout": r.payout}),
                         "win" if won else ("split" if delta == 0 and r.payout else "loss" if delta < 0 else "even"),
-                        delta, now, hand_id, table_id,
+                        delta, now, hand_id, table_id, seat_id,
                     ),
                 )
                 if won and self.win_gold:
@@ -466,7 +467,8 @@ class Store:
     async def admin_grant_chips(self, admin_id: int, user_id: int, amount: int, reason: str) -> int:
         """Audited manual correction of a wallet (support refunds). Never touches hands."""
         async with self.db.tx() as conn:
-            balance = await self._wallet(conn, user_id, amount, "admin_adjust", f"{iso()}:{admin_id}")
+            # A unique ref per correction: two grants in the same second are two separate corrections.
+            balance = await self._wallet(conn, user_id, amount, "admin_adjust", f"{iso()}:{admin_id}:{uuid.uuid4().hex}")
             await self._admin_log(conn, admin_id, "adjust_chips", str(user_id), f"{amount:+d} {reason}")
             return balance
 
@@ -563,8 +565,7 @@ class Store:
         neg_seats = await self.db.scalar("SELECT COUNT(*) FROM seats WHERE stack < 0")
         seat_mismatch = await self.db.scalar(
             "SELECT COUNT(*) FROM seats s WHERE s.status = 'active' AND s.stack != s.buyin_total +"
-            " COALESCE((SELECT SUM(h.amount) FROM hand_history h WHERE h.table_id = s.table_id AND h.user_id = s.user_id"
-            "  AND h.hand_id IS NOT NULL AND h.timestamp >= s.joined_at), 0)"
+            " COALESCE((SELECT SUM(h.amount) FROM hand_history h WHERE h.seat_id = s.id), 0)"
         )
         return {"mismatched": mismatched, "negative_balances": negative, "negative_seats": neg_seats,
                 "seat_mismatch": seat_mismatch,
