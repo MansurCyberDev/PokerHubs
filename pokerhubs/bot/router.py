@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 
 from ..services.tables import UserError
 from .context import App, Ctx
-from .handlers import admin, game, menu
+from .handlers import admin, game, menu, public
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ COMMANDS: dict[str, Command] = {
     "leave": game.cmd_leave,
     "table": game.cmd_table,
     "endgame": game.cmd_endgame,
+    "public": public.cmd_public,
     "admin": admin.cmd_admin,
     "find": admin.cmd_find,
     "user": admin.cmd_user,
@@ -47,6 +48,8 @@ COMMANDS: dict[str, Command] = {
     "reply": admin.cmd_reply,
     "broadcast": admin.cmd_broadcast,
     "stoptable": admin.cmd_stoptable,
+    "restrict": admin.cmd_restrict,
+    "unrestrict": admin.cmd_unrestrict,
 }
 
 CALLBACKS: dict[str, Callback] = {
@@ -55,13 +58,15 @@ CALLBACKS: dict[str, Callback] = {
     "l": menu.on_language,
     "t": game.on_table,
     "g": game.on_game,
+    "p": public.on_public,
     "a": admin.on_admin,
 }
 
-ADMIN_COMMANDS = frozenset({"admin", "find", "user", "ban", "unban", "grant", "reply", "broadcast", "stoptable"})
+ADMIN_COMMANDS = frozenset({"admin", "find", "user", "ban", "unban", "grant", "reply", "broadcast", "stoptable",
+                            "restrict", "unrestrict"})
 
 # Public command list for BotFather / set_my_commands (admin commands stay hidden).
-PUBLIC_COMMANDS = ["start", "menu", "game", "leave", "table", "endgame", "profile", "bonus", "shop", "top",
+PUBLIC_COMMANDS = ["start", "menu", "public", "game", "leave", "table", "endgame", "profile", "bonus", "shop", "top",
                    "history", "settings", "rules", "help", "language", "issue", "privacy", "paysupport"]
 
 

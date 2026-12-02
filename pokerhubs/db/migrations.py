@@ -248,7 +248,94 @@ async def _v4_hand_history_seat(conn: aiosqlite.Connection) -> None:
     await conn.execute("CREATE INDEX IF NOT EXISTS ix_hand_history_seat ON hand_history (seat_id)")
 
 
-MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances, _v4_hand_history_seat]
+async def _v5_public_tables(conn: aiosqlite.Connection) -> None:
+    """Public matchmaking tables played in private messages.
+
+    Additive only: existing rows keep their meaning (every existing table is a
+    ``group`` table). Rollback: the new tables and columns are ignored by v4
+    code, so restoring the pre-migration backup or simply running the previous
+    release on this file works; nothing existing is rewritten or dropped except
+    one index, which is recreated with the same rule for group tables.
+    """
+    cols = await _columns(conn, "poker_tables")
+    for col, definition in [
+        ("kind", "TEXT NOT NULL DEFAULT 'group' CHECK (kind IN ('group', 'public'))"),
+        ("lobby", "TEXT"),   # public: interface language of the lobby ('ru' | 'en')
+        ("stake", "TEXT"),   # public: stake level code, see services/public.py
+    ]:
+        if col not in cols:
+            await conn.execute(f"ALTER TABLE poker_tables ADD COLUMN {col} {definition}")
+    await _script(conn,
+        """
+        DROP INDEX IF EXISTS ux_tables_open_chat;
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_tables_open_chat ON poker_tables (chat_id)
+            WHERE status != 'closed' AND kind = 'group';
+        CREATE INDEX IF NOT EXISTS ix_tables_public_open ON poker_tables (kind, lobby, stake, status);
+
+        CREATE TABLE IF NOT EXISTS public_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES players (user_id),
+            lobby TEXT NOT NULL CHECK (lobby IN ('ru', 'en')),
+            stake TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('waiting', 'seated', 'cancelled', 'expired')),
+            table_id INTEGER REFERENCES poker_tables (id),
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_queue_one_wait_per_user ON public_queue (user_id) WHERE status = 'waiting';
+        CREATE INDEX IF NOT EXISTS ix_queue_waiting ON public_queue (status, lobby, stake, id);
+        CREATE INDEX IF NOT EXISTS ix_queue_updated ON public_queue (updated_at);
+
+        CREATE TABLE IF NOT EXISTS public_consents (
+            user_id INTEGER NOT NULL REFERENCES players (user_id),
+            version TEXT NOT NULL,
+            accepted_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, version)
+        );
+
+        CREATE TABLE IF NOT EXISTS player_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reporter_id INTEGER NOT NULL REFERENCES players (user_id),
+            reported_id INTEGER NOT NULL REFERENCES players (user_id),
+            table_id INTEGER NOT NULL REFERENCES poker_tables (id),
+            hand_no INTEGER,
+            reason TEXT NOT NULL CHECK (reason IN ('collusion', 'stalling', 'name', 'other')),
+            status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'dismissed', 'actioned')),
+            created_at TEXT NOT NULL,
+            reviewed_at TEXT,
+            reviewed_by INTEGER,
+            CHECK (reporter_id != reported_id),
+            UNIQUE (reporter_id, reported_id, table_id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_reports_status ON player_reports (status, created_at);
+        CREATE INDEX IF NOT EXISTS ix_reports_reporter ON player_reports (reporter_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS matchmaking_restrictions (
+            user_id INTEGER PRIMARY KEY REFERENCES players (user_id),
+            until TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_by INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    # Trigger bodies contain ';', so they cannot go through _script. These make the
+    # "one public wait OR one active seat per player" rule hold in the database itself.
+    await conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_queue_not_while_seated BEFORE INSERT ON public_queue"
+        " WHEN NEW.status = 'waiting'"
+        " AND EXISTS (SELECT 1 FROM seats WHERE user_id = NEW.user_id AND status = 'active')"
+        " BEGIN SELECT RAISE(ABORT, 'player already has an active seat'); END"
+    )
+    await conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS trg_seat_not_while_queued BEFORE INSERT ON seats"
+        " WHEN EXISTS (SELECT 1 FROM public_queue WHERE user_id = NEW.user_id AND status = 'waiting')"
+        " BEGIN SELECT RAISE(ABORT, 'player is waiting in the public queue'); END"
+    )
+
+
+MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances, _v4_hand_history_seat, _v5_public_tables]
 LATEST_VERSION = len(MIGRATIONS)
 
 

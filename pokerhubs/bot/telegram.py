@@ -27,6 +27,7 @@ from ..db.store import Store
 from ..i18n import t
 from ..rendering import images
 from ..services.notifier import Buttons
+from ..services.public import PublicTables
 from ..services.tables import TableManager
 from .context import App, Ctx
 from .handlers import menu
@@ -291,9 +292,14 @@ def build_application(settings: Settings) -> Application:
         app = App(settings=settings, store=store, tables=tables, notifier=notifier, bot_username=me.username or "")
         application.bot_data["app"] = app
         application.bot_data["db"] = db
+        public = PublicTables(tables, store, notifier, settings)
         recovered = await tables.recover()
         if recovered:
             log.warning("recovered %d interrupted table(s) after restart; stacks refunded", len(recovered))
+        reset = await public.recover()
+        if reset:
+            log.warning("ended %d public wait(s) left from before the restart", reset)
+        public.start()
         try:
             for lang in ("ru", "en"):
                 await application.bot.set_my_commands(
@@ -305,7 +311,7 @@ def build_application(settings: Settings) -> Application:
         if settings.health_port:
             async def probe() -> dict:
                 await store.db.scalar("SELECT 1")
-                return {"ok": True, "tables": len(tables.sessions)}
+                return {"ok": True, "tables": len(tables.sessions), **public.stats()}
 
             health = HealthServer(probe, port=settings.health_port)
             try:
@@ -318,6 +324,8 @@ def build_application(settings: Settings) -> Application:
     async def post_shutdown(application: Application) -> None:
         app: App | None = application.bot_data.get("app")
         if app is not None:
+            if app.tables.public is not None:
+                await app.tables.public.stop()
             await app.tables.shutdown()
         health: HealthServer | None = application.bot_data.get("health")
         if health is not None:

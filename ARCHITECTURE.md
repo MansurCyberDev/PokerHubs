@@ -4,7 +4,8 @@
 pokerhubs/
   core/        чистая логика без I/O: карты и колода, оценка рук, банки, движок раздачи
   db/          SQLite (WAL), миграции по PRAGMA user_version, Store — все операции с фишками
-  services/    TableManager — жизнь стола (лобби → раздачи → закрытие), порт Notifier
+  services/    TableManager — жизнь стола (лобби → раздачи → закрытие), порт Notifier;
+               PublicTables — лобби, очередь и общие столы в личке (docs/PUBLIC_TABLES.md)
   bot/         router + handlers (не зависят от Telegram), telegram.py — единственное место с PTB
   i18n/        t(lang, key, **params), locales/ru.json и en.json
   rendering/   Pillow-картинки стола и руки (запускаются в отдельном потоке)
@@ -53,6 +54,15 @@ pokerhubs/
 * `recover()` при старте закрывает столы, прерванные перезапуском, и возвращает фишки; `shutdown()` делает
   то же при штатной остановке.
 
+## Общие столы (`services/public.py`)
+
+Тот же `TableManager` и тот же движок, но стол с `kind = 'public'` не привязан к чату (`chat_id = 0`):
+публичная информация (действия, доска, банк, итоги) рассылается каждому сидящему игроку в личку через
+`TableManager._announce`, у каждого игрока своя копия журнала. `PublicTables` держит очередь в базе
+(`public_queue`), сажает игроков через обычный `join` и открывает стол только когда ждут минимум двое.
+«Одно ожидание или одно место на игрока» обеспечено индексами и триггерами в базе. Подробно:
+[docs/PUBLIC_TABLES.md](docs/PUBLIC_TABLES.md).
+
 ## Бот (`bot/`)
 
 `telegram.py` превращает update в `Ctx` (пользователь, чат, язык, способ ответить). `router.py` применяет общие
@@ -64,7 +74,10 @@ pokerhubs/
 SQLite в режиме WAL, одно соединение, записи сериализуются (`BEGIN IMMEDIATE` под asyncio-блокировкой).
 Миграции идемпотентны и выполняются в транзакции. Старые таблицы (`kaspi_payments`) сохранены только для
 чтения. Таблицы: `players`, `ledger`, `poker_tables`, `seats`, `hands`, `hand_history`, `banned_users`,
-`issue_messages`, `admin_log`, `app_errors`, `kaspi_payments` (архив).
+`issue_messages`, `admin_log`, `app_errors`, `kaspi_payments` (архив); с v5 — `public_queue`,
+`public_consents`, `player_reports`, `matchmaking_restrictions`.
 
-Ограничение масштаба: один процесс и одна база. Для сотен одновременных столов понадобится PostgreSQL и
-вынесение состояния стола из памяти процесса (см. ROADMAP).
+Ограничение масштаба: **только один процесс** и одна база. Живое состояние столов, блокировки и
+матчмейкинг находятся в памяти процесса, поэтому несколько копий бота на одной базе запускать нельзя. Для
+горизонтального масштабирования нужны PostgreSQL и вынесение состояния стола из памяти (план — в
+docs/PUBLIC_TABLES.md, раздел 9, и ROADMAP). Нагрузочный тест не проводился.

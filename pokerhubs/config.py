@@ -47,6 +47,10 @@ class Settings:
     pause_between_hands: int = 6
     max_seats: int = 9
     render_images: bool = True
+    # Public matchmaking tables in private messages (services/public.py).
+    public_tables: bool = True
+    public_seats: int = 6
+    public_queue_seconds: int = 600
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -81,6 +85,9 @@ class Settings:
             pause_between_hands=_int(env, "POKER_HAND_PAUSE", 6, 0, 60),
             max_seats=_int(env, "POKER_MAX_PLAYERS", 9, 2, 9),
             render_images=env.get("POKER_RENDER_IMAGES", "1").strip() not in ("0", "false", "no"),
+            public_tables=env.get("POKER_PUBLIC_TABLES", "1").strip().lower() not in ("0", "false", "no"),
+            public_seats=_int(env, "POKER_PUBLIC_SEATS", 6, 2, 9),
+            public_queue_seconds=_int(env, "POKER_PUBLIC_QUEUE_TIME", 600, 60, 86400),
         )
 
     def is_admin(self, user_id: int) -> bool:

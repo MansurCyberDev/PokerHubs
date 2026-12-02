@@ -50,6 +50,14 @@ class NotFound(StoreError):
     pass
 
 
+class AlreadyQueued(StoreError):
+    pass
+
+
+class QueueGone(StoreError):
+    """The queue entry a seat was reserved for is no longer waiting (cancelled or expired)."""
+
+
 def utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -291,11 +299,25 @@ class Store:
         )
         return SeatRow(**r) if r else None
 
-    async def sit_down(self, table_id: int, user_id: int, buyin: int) -> SeatRow:
+    async def sit_down(self, table_id: int, user_id: int, buyin: int, queue_id: int | None = None) -> SeatRow:
+        """Move ``buyin`` from the wallet to a new seat in one transaction.
+
+        With ``queue_id`` the player's waiting public-queue entry is marked seated in
+        the same transaction, so a seat is taken and charged at most once per wait and
+        never while the wait was already cancelled.
+        """
         if buyin <= 0:
             raise ValueError("buy-in must be positive")
         try:
             async with self.db.tx() as conn:
+                if queue_id is not None:
+                    q = await conn.execute(
+                        "UPDATE public_queue SET status = 'seated', table_id = ?, updated_at = ?"
+                        " WHERE id = ? AND user_id = ? AND status = 'waiting'",
+                        (table_id, iso(), queue_id, user_id),
+                    )
+                    if q.rowcount != 1:
+                        raise QueueGone(str(queue_id))
                 table = await (await conn.execute(
                     "SELECT status, max_seats, min_buyin, max_buyin FROM poker_tables WHERE id = ?", (table_id,)
                 )).fetchone()
@@ -358,6 +380,18 @@ class Store:
             )
         return returned
 
+    async def create_public_table(self, lobby: str, stake: str, creator_id: int, small_blind: int, big_blind: int,
+                                  min_buyin: int, max_buyin: int, max_seats: int) -> int:
+        """A public table has no chat (chat_id 0): everything is delivered in private messages."""
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "INSERT INTO poker_tables (chat_id, creator_id, status, small_blind, big_blind, min_buyin, max_buyin,"
+                " max_seats, language, created_at, kind, lobby, stake)"
+                " VALUES (0, ?, 'lobby', ?, ?, ?, ?, ?, ?, ?, 'public', ?, ?)",
+                (creator_id, small_blind, big_blind, min_buyin, max_buyin, max_seats, lobby, iso(), lobby, stake),
+            )
+            return int(cur.lastrowid or 0)
+
     async def recover_after_restart(self) -> list[dict]:
         """Close every table left open by a crash or restart, refunding stacks."""
         out = []
@@ -365,6 +399,190 @@ class Store:
             returned = await self.close_table(table["id"], "restart")
             out.append({"table": table, "returned": returned})
         return out
+
+    # ========================================================= public queue
+    async def enqueue(self, user_id: int, lobby: str, stake: str) -> int:
+        """Start waiting for a public seat. One wait per player; never while seated (DB-enforced)."""
+        now = iso()
+        try:
+            async with self.db.tx() as conn:
+                seated = await (await conn.execute(
+                    "SELECT 1 FROM seats WHERE user_id = ? AND status = 'active'", (user_id,))).fetchone()
+                if seated:
+                    raise AlreadySeated(str(user_id))
+                cur = await conn.execute(
+                    "INSERT INTO public_queue (user_id, lobby, stake, status, created_at, updated_at)"
+                    " VALUES (?, ?, ?, 'waiting', ?, ?)",
+                    (user_id, lobby, stake, now, now),
+                )
+                return int(cur.lastrowid or 0)
+        except sqlite3.IntegrityError as exc:
+            if "active seat" in str(exc):
+                raise AlreadySeated(str(user_id)) from exc
+            raise AlreadyQueued(str(user_id)) from exc
+
+    async def cancel_queue(self, user_id: int, status: str = "cancelled", reason: str = "") -> dict | None:
+        """End a player's wait without touching any balance. Returns the entry or None if not waiting."""
+        if status not in ("cancelled", "expired"):
+            raise ValueError(status)
+        async with self.db.tx() as conn:
+            row = await (await conn.execute(
+                "SELECT * FROM public_queue WHERE user_id = ? AND status = 'waiting'", (user_id,))).fetchone()
+            if row is None:
+                return None
+            await conn.execute(
+                "UPDATE public_queue SET status = ?, reason = ?, updated_at = ? WHERE id = ? AND status = 'waiting'",
+                (status, reason[:100], iso(), row["id"]),
+            )
+        return dict(row)
+
+    async def waiting_entry(self, user_id: int) -> dict | None:
+        return await self.db.fetchone("SELECT * FROM public_queue WHERE user_id = ? AND status = 'waiting'", (user_id,))
+
+    async def waiting_for(self, lobby: str, stake: str) -> list[dict]:
+        return await self.db.fetchall(
+            "SELECT * FROM public_queue WHERE status = 'waiting' AND lobby = ? AND stake = ? ORDER BY id", (lobby, stake)
+        )
+
+    async def queue_counts(self, lobby: str) -> dict[str, int]:
+        rows = await self.db.fetchall(
+            "SELECT stake, COUNT(*) AS n FROM public_queue WHERE status = 'waiting' AND lobby = ? GROUP BY stake", (lobby,)
+        )
+        return {r["stake"]: r["n"] for r in rows}
+
+    async def stale_waits(self, older_than: datetime) -> list[dict]:
+        return await self.db.fetchall(
+            "SELECT * FROM public_queue WHERE status = 'waiting' AND created_at <= ? ORDER BY id", (iso(older_than),)
+        )
+
+    async def all_waiting(self) -> list[dict]:
+        return await self.db.fetchall("SELECT * FROM public_queue WHERE status = 'waiting' ORDER BY id")
+
+    async def purge_old_public_records(self, now: datetime | None = None, queue_days: int = 30,
+                                       report_days: int = 180) -> dict:
+        """Retention: finished waits after ``queue_days``, reviewed reports after ``report_days``."""
+        now = now or utcnow()
+        async with self.db.tx() as conn:
+            q = await conn.execute("DELETE FROM public_queue WHERE status != 'waiting' AND updated_at < ?",
+                                   (iso(now - timedelta(days=queue_days)),))
+            r = await conn.execute("DELETE FROM player_reports WHERE status != 'open' AND reviewed_at < ?",
+                                   (iso(now - timedelta(days=report_days)),))
+            await conn.execute("DELETE FROM matchmaking_restrictions WHERE until < ?", (iso(now),))
+        return {"queue": q.rowcount, "reports": r.rowcount}
+
+    # ============================================== consent and restrictions
+    async def has_consent(self, user_id: int, version: str) -> bool:
+        return await self.db.scalar(
+            "SELECT 1 FROM public_consents WHERE user_id = ? AND version = ?", (user_id, version)) is not None
+
+    async def give_consent(self, user_id: int, version: str) -> None:
+        async with self.db.tx() as conn:
+            await conn.execute(
+                "INSERT OR IGNORE INTO public_consents (user_id, version, accepted_at) VALUES (?, ?, ?)",
+                (user_id, version, iso()),
+            )
+
+    async def restriction_of(self, user_id: int, now: datetime | None = None) -> dict | None:
+        """An active public-matchmaking restriction (separate from the full ban)."""
+        return await self.db.fetchone(
+            "SELECT * FROM matchmaking_restrictions WHERE user_id = ? AND until > ?", (user_id, iso(now)))
+
+    async def restrict_matchmaking(self, admin_id: int, user_id: int, hours: int, reason: str) -> str:
+        until = iso(utcnow() + timedelta(hours=hours))
+        async with self.db.tx() as conn:
+            await conn.execute(
+                "INSERT INTO matchmaking_restrictions (user_id, until, reason, created_by, created_at)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET until = excluded.until,"
+                " reason = excluded.reason, created_by = excluded.created_by, created_at = excluded.created_at",
+                (user_id, until, reason[:200], admin_id, iso()),
+            )
+            await self._admin_log(conn, admin_id, "mm_restrict", str(user_id), f"{hours}h {reason}")
+        return until
+
+    async def lift_restriction(self, admin_id: int, user_id: int) -> bool:
+        async with self.db.tx() as conn:
+            cur = await conn.execute("DELETE FROM matchmaking_restrictions WHERE user_id = ?", (user_id,))
+            await self._admin_log(conn, admin_id, "mm_unrestrict", str(user_id), "")
+            return cur.rowcount == 1
+
+    # ================================================================ reports
+    async def report_targets(self, reporter_id: int, table_id: int) -> list[dict]:
+        """Opponents the reporter shared this public table with (seat ids, never Telegram ids)."""
+        return await self.db.fetchall(
+            "SELECT MAX(s.id) AS seat_id, p.first_name FROM seats s JOIN players p ON p.user_id = s.user_id"
+            " JOIN poker_tables t ON t.id = s.table_id"
+            " WHERE s.table_id = ? AND t.kind = 'public' AND s.user_id != ?"
+            " AND EXISTS (SELECT 1 FROM seats me WHERE me.table_id = s.table_id AND me.user_id = ?)"
+            " GROUP BY s.user_id ORDER BY MIN(s.id)",
+            (table_id, reporter_id, reporter_id),
+        )
+
+    async def create_report(self, reporter_id: int, seat_id: int, reason: str, hand_no: int | None,
+                            daily_limit: int = 5) -> tuple[str, dict | None]:
+        """File a report about the player of ``seat_id``.
+
+        Returns ('ok' | 'duplicate' | 'limit' | 'invalid', report). Valid only for an
+        opponent at a public table the reporter also sat at; one report per
+        reporter, opponent and table; at most ``daily_limit`` reports a day.
+        """
+        if reason not in ("collusion", "stalling", "name", "other"):
+            return "invalid", None
+        now = utcnow()
+        async with self.db.tx() as conn:
+            target = await (await conn.execute(
+                "SELECT s.user_id, s.table_id FROM seats s JOIN poker_tables t ON t.id = s.table_id"
+                " WHERE s.id = ? AND t.kind = 'public'", (seat_id,))).fetchone()
+            if target is None or target[0] == reporter_id:
+                return "invalid", None
+            reported_id, table_id = int(target[0]), int(target[1])
+            shared = await (await conn.execute(
+                "SELECT 1 FROM seats WHERE table_id = ? AND user_id = ?", (table_id, reporter_id))).fetchone()
+            if shared is None:
+                return "invalid", None
+            dup = await (await conn.execute(
+                "SELECT 1 FROM player_reports WHERE reporter_id = ? AND reported_id = ? AND table_id = ?",
+                (reporter_id, reported_id, table_id))).fetchone()
+            if dup:
+                return "duplicate", None
+            recent = await (await conn.execute(
+                "SELECT COUNT(*) FROM player_reports WHERE reporter_id = ? AND created_at > ?",
+                (reporter_id, iso(now - timedelta(hours=24))))).fetchone()
+            if recent and recent[0] >= daily_limit:
+                return "limit", None
+            cur = await conn.execute(
+                "INSERT INTO player_reports (reporter_id, reported_id, table_id, hand_no, reason, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                (reporter_id, reported_id, table_id, hand_no, reason, iso(now)),
+            )
+            report_id = int(cur.lastrowid or 0)
+        return "ok", {"id": report_id, "reported_id": reported_id, "table_id": table_id, "reason": reason}
+
+    async def open_reports(self, limit: int = 20) -> list[dict]:
+        """Open reports for moderators, with how many distinct players reported the same person."""
+        return await self.db.fetchall(
+            "SELECT r.*, p.first_name AS reported_name,"
+            " (SELECT COUNT(DISTINCT reporter_id) FROM player_reports x WHERE x.reported_id = r.reported_id"
+            "  AND x.status = 'open') AS reporters"
+            " FROM player_reports r JOIN players p ON p.user_id = r.reported_id"
+            " WHERE r.status = 'open' ORDER BY r.id LIMIT ?",
+            (limit,),
+        )
+
+    async def get_report(self, report_id: int) -> dict | None:
+        return await self.db.fetchone("SELECT * FROM player_reports WHERE id = ?", (report_id,))
+
+    async def resolve_report(self, report_id: int, admin_id: int, status: str) -> dict | None:
+        if status not in ("dismissed", "actioned"):
+            raise ValueError(status)
+        async with self.db.tx() as conn:
+            cur = await conn.execute(
+                "UPDATE player_reports SET status = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'open'",
+                (status, iso(), admin_id, report_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            await self._admin_log(conn, admin_id, f"report_{status}", str(report_id), "")
+        return await self.get_report(report_id)
 
     # ================================================================= hands
     async def start_hand(self, hand_id: str, table_id: int, hand_no: int, participants: Sequence[dict]) -> None:
@@ -508,6 +726,9 @@ class Store:
             "table_chips": await q("SELECT COALESCE(SUM(stack), 0) FROM seats WHERE status = 'active'"),
             "issues_pending": await q("SELECT COUNT(*) FROM issue_messages WHERE status = 'pending'"),
             "legacy_payments": await q("SELECT COUNT(*) FROM kaspi_payments"),
+            "public_tables": await q("SELECT COUNT(*) FROM poker_tables WHERE status != 'closed' AND kind = 'public'"),
+            "public_waiting": await q("SELECT COUNT(*) FROM public_queue WHERE status = 'waiting'"),
+            "reports_open": await q("SELECT COUNT(*) FROM player_reports WHERE status = 'open'"),
         }
 
     async def legacy_payments_summary(self) -> dict:
