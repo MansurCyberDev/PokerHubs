@@ -23,6 +23,7 @@ def _panel_buttons(ctx: Ctx) -> list:
         [(ctx.t("admin.btn.tables"), "a:tables"), (ctx.t("admin.btn.issues"), "a:issues")],
         [(ctx.t("admin.btn.errors"), "a:errors"), (ctx.t("admin.btn.log"), "a:log")],
         [(ctx.t("admin.btn.audit"), "a:audit"), (ctx.t("admin.btn.legacy"), "a:legacy")],
+        [(ctx.t("admin.btn.reports"), "a:reports")],
     ]
 
 
@@ -115,6 +116,31 @@ async def on_admin(app: App, ctx: Ctx, parts: list[str]) -> None:
                              negative_seats=audit["negative_seats"], seat_mismatch=audit["seat_mismatch"],
                              wallets=s["wallet_chips"], tables=s["table_chips"], mismatched=len(audit["mismatched"])),
                        [_back(ctx)])
+    elif screen == "reports":
+        rows = await store.open_reports(10)
+        lines = [ctx.t("admin.reports_title", n=len(rows))]
+        buttons = []
+        for r in rows:
+            # Moderators see who was reported and how many different players reported them;
+            # the reported player never learns who reported them.
+            lines.append(ctx.t("admin.report_line", id=r["id"], name=esc(r["reported_name"] or ""),
+                               user=r["reported_id"], reason=ctx.t(f"public.reason.{r['reason']}"),
+                               table=r["table_id"], hand=r["hand_no"] or "—", reporters=r["reporters"],
+                               when=esc(r["created_at"][:16])))
+            buttons.append([(ctx.t("admin.btn.report_dismiss", id=r["id"]), f"a:rd:{r['id']}"),
+                            (ctx.t("admin.btn.report_restrict", id=r["id"]), f"a:rx:{r['id']}")])
+        lines.append(ctx.t("admin.reports_hint"))
+        buttons.append(_back(ctx))
+        await ctx.show("\n".join(lines), buttons)
+    elif screen in ("rd", "rx") and len(parts) > 2 and as_uint(parts[2]) is not None:
+        report = await store.resolve_report(int(parts[2]), ctx.user_id, "dismissed" if screen == "rd" else "actioned")
+        if report is None:
+            raise UserError("admin.report_missing")
+        if screen == "rx":
+            await store.restrict_matchmaking(ctx.user_id, report["reported_id"], 24, f"report #{report['id']}")
+            await _remove_from_public(app, report["reported_id"])
+        await ctx.answer(ctx.t("admin.report_done", id=report["id"]))
+        await on_admin(app, ctx, ["a", "reports"])
     elif screen == "legacy":
         summary = await store.legacy_payments_summary()
         lines = [ctx.t("admin.legacy_title")] + [
@@ -242,6 +268,40 @@ async def cmd_broadcast(app: App, ctx: Ctx, args: list[str]) -> None:
     n = await app.store.count_players()
     await ctx.reply(ctx.t("admin.broadcast_confirm", n=n, text=esc(text)),
                     [[(ctx.t("btn.confirm"), "a:bc:yes"), (ctx.t("btn.cancel"), "a:bc:no")]])
+
+
+async def _remove_from_public(app: App, user_id: int) -> None:
+    """A matchmaking restriction also ends a current public wait or seat (stack returned as usual)."""
+    await app.store.cancel_queue(user_id, "cancelled", "restricted")
+    session = app.tables.session_for_user(user_id)
+    if session is not None and session.public:
+        try:
+            await app.tables.leave(user_id)
+        except UserError:
+            pass
+
+
+async def cmd_restrict(app: App, ctx: Ctx, args: list[str]) -> None:
+    """/restrict <user_id> <hours> <reason> — keep a player out of public tables only (not a ban)."""
+    _require_admin(ctx)
+    uid, hours = _int_arg(args, 0), _int_arg(args, 1)
+    reason = " ".join(args[2:]).strip()
+    if not reason or not 1 <= hours <= 24 * 365:
+        raise UserError("admin.usage")
+    if await app.store.get_player(uid) is None:
+        raise UserError("admin.no_user")
+    if uid in app.settings.admin_ids:
+        raise UserError("admin.cannot_ban_admin")
+    until = await app.store.restrict_matchmaking(ctx.user_id, uid, hours, reason)
+    await _remove_from_public(app, uid)
+    await ctx.reply(ctx.t("admin.restricted", id=uid, until=until[:16].replace("T", " ")))
+
+
+async def cmd_unrestrict(app: App, ctx: Ctx, args: list[str]) -> None:
+    _require_admin(ctx)
+    uid = _int_arg(args, 0)
+    done = await app.store.lift_restriction(ctx.user_id, uid)
+    await ctx.reply(ctx.t("admin.unrestricted" if done else "admin.not_restricted", id=uid))
 
 
 async def cmd_stoptable(app: App, ctx: Ctx, args: list[str]) -> None:

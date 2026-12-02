@@ -14,7 +14,7 @@ def _all_data(r):
 async def test_main_menu_is_short_and_highlights_play(app):  # noqa: F811
     r = await cmd(app, 1, "/menu")
     data = _all_data(r)
-    assert len(data) <= 6
+    assert len(data) <= 7  # + 🌍 public tables next to Play
     assert data[0] == "m:play" and r.style_of("m:play") == "success"
     assert "m:settings" in data and "m:shop" in data
     for moved in ("m:lang", "m:help", "m:support", "m:rules", "m:history"):

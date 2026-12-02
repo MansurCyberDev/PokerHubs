@@ -4,6 +4,7 @@ Menu map (callback data in brackets):
 
     Main [m:main]
       ▶️ Play [m:play]                      (green, the one main action)
+      🌍 Public tables [m:public]           (matchmaking with strangers in DM, handlers/public.py)
       🎁 Bonus [m:bonus]  · 🛒 Shop [m:shop] (bonus is blue while it can be claimed)
       👤 Profile [m:profile] · 🏆 Top [m:top]
       ⚙️ Settings [m:settings]
@@ -25,6 +26,7 @@ from ...i18n import LANGS
 from ...services.tables import esc
 from ...skins import BEST_PACK, CARD_SKINS, GOLD_PACKS, TABLE_SKINS, skin_name
 from ..context import App, Ctx
+from . import public
 
 
 def back_row(ctx: Ctx, parent: str = "") -> list:
@@ -34,11 +36,14 @@ def back_row(ctx: Ctx, parent: str = "") -> list:
     return [(ctx.t("btn.menu"), "m:main")]
 
 
-def main_buttons(ctx: Ctx, bonus_ready: bool = False) -> list:
-    """Six buttons: one coloured main action, the daily bonus (coloured while it waits), then pairs."""
+def main_buttons(ctx: Ctx, bonus_ready: bool = False, public: bool = True) -> list:
+    """One coloured main action (+ public tables), the daily bonus (coloured while it waits), then pairs."""
     bonus = (ctx.t("menu.bonus_ready"), "m:bonus", "primary") if bonus_ready else (ctx.t("menu.bonus"), "m:bonus")
+    first: list = [(ctx.t("menu.play"), "m:play", "success")]
+    if public:
+        first.append((ctx.t("menu.public"), "m:public"))
     return [
-        [(ctx.t("menu.play"), "m:play", "success")],
+        first,
         [bonus, (ctx.t("menu.shop"), "m:shop")],
         [(ctx.t("menu.profile"), "m:profile"), (ctx.t("menu.top"), "m:top")],
         [(ctx.t("menu.settings"), "m:settings")],
@@ -50,6 +55,9 @@ async def cmd_start(app: App, ctx: Ctx, args: list[str]) -> None:
     if not ctx.private:
         await ctx.reply(ctx.t("start.group", bot=app.bot_username),
                         [[(ctx.t("btn.open_dm"), f"url:https://t.me/{app.bot_username}?start=menu")]])
+        return
+    if args and args[0] == "public":  # invite link t.me/<bot>?start=public
+        await public.show_main(app, ctx)
         return
     if player is not None and player["games_played"] == 0 and not player.get("last_bonus") \
             and (not args or args[0] != "menu"):
@@ -68,8 +76,11 @@ async def show_main(app: App, ctx: Ctx) -> None:
     lines = [f'{ctx.t("menu.title")} · {ctx.t("menu.subtitle")}', "", ctx.t("menu.balance", chips=balance, gold=gold)]
     if seat:
         lines += ["", ctx.t("menu.seated", stack=seat.seats[ctx.user_id].stack)]
+    elif await app.store.waiting_entry(ctx.user_id):
+        lines += ["", ctx.t("menu.waiting_public")]
     lines += ["", ctx.t("menu.virtual_note")]
-    await ctx.show("\n".join(lines), main_buttons(ctx, player is not None and app.store.bonus_ready(player)))
+    await ctx.show("\n".join(lines), main_buttons(ctx, player is not None and app.store.bonus_ready(player),
+                                                   public=app.settings.public_tables))
 
 
 async def cmd_menu(app: App, ctx: Ctx, args: list[str]) -> None:
@@ -435,6 +446,7 @@ SCREENS = {
     "main": show_main, "play": show_play, "profile": show_profile, "history": show_history, "top": show_top,
     "bonus": claim_bonus, "shop": show_shop, "lang": show_language, "rules": show_rules, "help": show_help,
     "support": show_support, "privacy": show_privacy, "settings": show_settings, "gold": show_gold,
+    "public": public.show_main,
 }
 
 

@@ -12,6 +12,7 @@ from pokerhubs.bot.router import PUBLIC_COMMANDS
 from pokerhubs.core.engine import Street
 from pokerhubs.core.evaluator import HandValue
 from pokerhubs.i18n import LANGS, catalog, t
+from pokerhubs.services.public import REPORT_REASONS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "pokerhubs"
 
@@ -45,8 +46,8 @@ def _static_keys() -> dict:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 v = node.value
-                if v.count(".") >= 1 and v.split(".")[0] in {"table", "error", "turn", "result", "admin", "support"} \
-                        and " " not in v and v.replace(".", "").replace("_", "").isalnum():
+                if v.count(".") >= 1 and v.split(".")[0] in {"table", "error", "turn", "result", "admin", "support", "public"} \
+                        and " " not in v and not v.endswith(".") and v.replace(".", "").replace("_", "").isalnum():
                     found.setdefault(v, set())
     return found
 
@@ -90,6 +91,8 @@ def test_dynamic_key_families_exist():
         assert f"street.{street.value}" in ru
     for category in range(10):
         assert HandValue(category, ()).name_key in ru
+    for reason in REPORT_REASONS:
+        assert f"public.reason.{reason}" in ru
     for cmd in PUBLIC_COMMANDS:
         assert f"cmd.{cmd}" in ru
         assert len(t("en", f"cmd.{cmd}")) <= 256

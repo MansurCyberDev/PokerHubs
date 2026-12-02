@@ -21,7 +21,7 @@ from typing import Any
 from ..config import Settings
 from ..core.cards import format_cards
 from ..core.engine import Action, HandEngine, IllegalAction, Street
-from ..db.store import AlreadySeated, InsufficientChips, Store, StoreError
+from ..db.store import AlreadySeated, InsufficientChips, QueueGone, Store, StoreError
 from ..i18n import t
 from ..skins import DEFAULT_CARD_SKIN, DEFAULT_TABLE_SKIN
 from .notifier import Buttons, Notifier
@@ -63,6 +63,9 @@ class SeatInfo:
     prompt_msg: int | None = None
     timeouts: int = 0  # consecutive turns that ran out of time
     away: bool = False  # stood up for being away (AFK_TIMEOUTS timeouts in a row)
+    # Public tables: each player has a personal copy of the table log in their DM.
+    log_msg: int | None = None
+    log_text: str = ""
 
 
 @dataclass
@@ -94,6 +97,14 @@ class TableSession:
     timer: asyncio.Task | None = None
     next_hand_task: asyncio.Task | None = None
     idle_task: asyncio.Task | None = None
+    # "group": played in a group chat. "public": matchmaking table, played only in DMs.
+    kind: str = "group"
+    lobby: str = ""
+    stake: str = ""
+
+    @property
+    def public(self) -> bool:
+        return self.kind == "public"
 
     @property
     def eng(self) -> HandEngine:
@@ -121,6 +132,8 @@ class TableManager:
         self.sessions: dict[int, TableSession] = {}
         self.by_chat: dict[int, int] = {}
         self.by_user: dict[int, int] = {}
+        # Matchmaking service (services/public.py); told when a public seat frees up.
+        self.public: Any = None
 
     # ================================================================ lookup
     def session_for_chat(self, chat_id: int) -> TableSession | None:
@@ -138,7 +151,8 @@ class TableManager:
         for item in recovered:
             table = item["table"]
             lang = table["language"]
-            await self.notify.send(table["chat_id"], t(lang, "table.recovered"))
+            if table.get("kind", "group") == "group":
+                await self.notify.send(table["chat_id"], t(lang, "table.recovered"))
             for user_id, chips in item["returned"].items():
                 ulang = await self.store.get_language(user_id)
                 await self.notify.send(user_id, t(ulang, "table.recovered_dm", chips=chips))
@@ -183,7 +197,7 @@ class TableManager:
         session.idle_task = asyncio.create_task(idle())
 
     # ============================================================== seating
-    async def join(self, table_id: int, user: dict, buyin: int) -> SeatInfo:
+    async def join(self, table_id: int, user: dict, buyin: int, queue_id: int | None = None) -> SeatInfo:
         session = self.sessions.get(table_id)
         if session is None or session.status == "closed":
             raise UserError("error.table_gone")
@@ -199,22 +213,36 @@ class TableManager:
                 raise UserError("table.not_enough_chips", need=buyin, have=player["current_balance"] if player else 0)
             lang = player["language"]
             # Cards are dealt in private messages: make sure the bot can reach the player first.
-            probe = await self.notify.send(user["user_id"], t(lang, "table.joining_dm", chat=esc(user.get("chat_title", ""))))
+            if session.public:
+                probe = await self.notify.send(user["user_id"], t(lang, "public.joining_dm", no=session.table_id))
+            else:
+                probe = await self.notify.send(user["user_id"], t(lang, "table.joining_dm",
+                                                                  chat=esc(user.get("chat_title", ""))))
             if probe is None:
                 raise UserError("table.open_dm_first")
+            if queue_id is None and await self.store.waiting_entry(user["user_id"]):
+                await self.notify.delete(user["user_id"], probe)
+                raise UserError("public.in_queue")
             try:
-                row = await self.store.sit_down(table_id, user["user_id"], buyin)
+                row = await self.store.sit_down(table_id, user["user_id"], buyin, queue_id=queue_id)
+            except QueueGone:
+                await self.notify.delete(user["user_id"], probe)
+                raise UserError("public.queue_gone")
             except AlreadySeated:
                 raise UserError("table.seated_elsewhere")
             except InsufficientChips:
                 raise UserError("table.not_enough_chips", need=buyin, have=player["current_balance"])
-            seat = SeatInfo(row.id, row.seat_no, user["user_id"], user.get("first_name") or "Player", buyin, lang,
+            name = (user.get("first_name") or "Player")[:24] if session.public else (user.get("first_name") or "Player")
+            seat = SeatInfo(row.id, row.seat_no, user["user_id"], name, buyin, lang,
                             player["card_skin"], player["table_skin"])
             session.seats[seat.user_id] = seat
             self.by_user[seat.user_id] = table_id
             await self.notify.edit(user["user_id"], probe, t(lang, "table.joined_dm", buyin=buyin,
                                                              sb=session.small_blind, bb=session.big_blind,
                                                              turn=self.settings.turn_seconds))
+            if session.public and session.status == "running":
+                await self._announce(session, t(session.lang, "public.sat_down", name=esc(seat.name),
+                                                n=len(session.seats), max=session.max_seats), exclude=seat.user_id)
             await self._refresh_lobby(session)
             if session.status == "running" and not session.in_hand and session.next_hand_task is None:
                 self._schedule_next_hand(session)
@@ -247,13 +275,30 @@ class TableManager:
         chips = await self.store.stand_up(seat.seat_id)
         session.seats.pop(seat.user_id, None)
         self.by_user.pop(seat.user_id, None)
+        await self._clear_prompt(session, seat)
         await self.notify.send(seat.user_id, t(seat.lang, "table.cashed_out", chips=chips))
-        await self.notify.send(session.chat_id, t(session.lang, key, name=esc(seat.name), chips=chips))
+        await self._announce(session, t(session.lang, key, name=esc(seat.name), chips=chips))
+        if session.public and self.public is not None:
+            self.public.seat_freed(session)
         return chips
+
+    async def _announce(self, session: TableSession, text: str, buttons: Buttons | None = None,
+                        exclude: int | None = None) -> None:
+        """Public information about the table: to the group chat, or to every seated player's DM.
+
+        Only shared facts go through here (actions, board, pot, results): hole cards are
+        sent one by one to their owner and never through this method.
+        """
+        if not session.public:
+            await self.notify.send(session.chat_id, text, buttons)
+            return
+        for seat in session.ordered_seats():
+            if seat.user_id != exclude:
+                await self.notify.send(seat.user_id, text, buttons)
 
     # ============================================================= settings
     async def change_setting(self, table_id: int, user_id: int, what: str) -> None:
-        session = self._session_or_error(table_id)
+        session = self._session_or_error(table_id, group_only=True)
         async with session.lock:
             if user_id != session.creator_id:
                 raise UserError("table.creator_only")
@@ -278,7 +323,7 @@ class TableManager:
 
     # ================================================================ start
     async def request_start(self, table_id: int, user_id: int) -> None:
-        session = self._session_or_error(table_id)
+        session = self._session_or_error(table_id, group_only=True)
         async with session.lock:
             if user_id != session.creator_id:
                 raise UserError("table.creator_only")
@@ -290,7 +335,7 @@ class TableManager:
             await self._refresh_lobby(session)
 
     async def confirm_start(self, table_id: int, user_id: int) -> None:
-        session = self._session_or_error(table_id)
+        session = self._session_or_error(table_id, group_only=True)
         async with session.lock:
             if user_id != session.creator_id:
                 raise UserError("table.creator_only")
@@ -308,7 +353,7 @@ class TableManager:
             await self._start_hand(session)
 
     async def cancel_start(self, table_id: int, user_id: int) -> None:
-        session = self._session_or_error(table_id)
+        session = self._session_or_error(table_id, group_only=True)
         async with session.lock:
             if user_id != session.creator_id:
                 raise UserError("table.creator_only")
@@ -316,17 +361,19 @@ class TableManager:
             await self._refresh_lobby(session)
 
     async def end_table(self, table_id: int, user_id: int, is_admin: bool = False) -> None:
-        session = self._session_or_error(table_id)
+        session = self._session_or_error(table_id, group_only=not is_admin)
         async with session.lock:
             if user_id != session.creator_id and not is_admin:
                 raise UserError("table.creator_only")
             key = "table.closed_admin" if is_admin and user_id != session.creator_id else "table.closed_creator"
             await self._close(session, "admin" if is_admin else "creator", announce_key=key)
 
-    def _session_or_error(self, table_id: int) -> TableSession:
+    def _session_or_error(self, table_id: int, group_only: bool = False) -> TableSession:
         session = self.sessions.get(table_id)
         if session is None or session.status == "closed":
             raise UserError("error.table_gone")
+        if group_only and session.public:
+            raise UserError("public.no_creator")  # a public table has no owner: nobody can reconfigure or end it
         return session
 
     async def _close(self, session: TableSession, reason: str, announce_key: str) -> None:
@@ -341,7 +388,8 @@ class TableManager:
         results = await self.store.table_results(session.table_id)
         session.status = "closed"
         session.engine = None
-        for seat in session.seats.values():
+        seated = session.ordered_seats()
+        for seat in seated:
             self.by_user.pop(seat.user_id, None)
             await self._clear_prompt(session, seat)
             chips = returned.get(seat.user_id, 0)
@@ -358,6 +406,11 @@ class TableManager:
                 diff = (r["final"] or 0) - r["buyin_total"]
                 lines.append(t(session.lang, "table.results_line", name=esc(r["first_name"] or r["user_id"]),
                                buyin=r["buyin_total"], final=r["final"] or 0, diff=f"{diff:+d}"))
+        if session.public:
+            log.info("public table %s closed (%s), %d players refunded", session.table_id, reason, len(seated))
+            for seat in seated:
+                await self.notify.send(seat.user_id, "\n".join(lines))
+            return
         if session.lobby_msg:
             await self.notify.edit(session.chat_id, session.lobby_msg, t(session.lang, "table.lobby_closed"))
         await self.notify.send(session.chat_id, "\n".join(lines))
@@ -380,8 +433,11 @@ class TableManager:
     async def _start_hand(self, session: TableSession) -> None:
         players = self._eligible(session)
         if len(players) < 2:
-            await self.notify.send(session.chat_id, t(session.lang, "table.waiting_players"))
+            await self._announce(session, t(session.lang, "public.waiting_players" if session.public
+                                            else "table.waiting_players"))
             self._arm_idle(session)
+            if session.public and self.public is not None:
+                self.public.seat_freed(session)
             return
         if session.idle_task:
             session.idle_task.cancel()
@@ -412,7 +468,10 @@ class TableManager:
         session.log_lines.append(t(session.lang, "hand.started", no=session.hand_no, button=esc(players[button].name),
                                    sb=esc(sb_name), bb=esc(bb_name), small=session.small_blind, big=session.big_blind))
         await self._send_group_table(session, t(session.lang, "hand.caption_start", no=session.hand_no))
-        session.log_msg = await self.notify.send(session.chat_id, "\n".join(session.log_lines))
+        if session.public:
+            await self._update_log(session)
+        else:
+            session.log_msg = await self.notify.send(session.chat_id, "\n".join(session.log_lines))
         for p in players:
             await self._send_hole_cards(session, p)
         await self._prompt(session)
@@ -437,6 +496,17 @@ class TableManager:
 
     async def _send_group_table(self, session: TableSession, caption: str, reveal: set | None = None) -> None:
         eng = session.eng
+        if session.public:
+            # Text only: one picture per street for every player would hit Telegram's flood limits.
+            board = format_cards(eng.board) if eng.board else "—"
+            seats_line = " · ".join(
+                f"{'🔘' if i == eng.button else ''}{esc(s.name)} {s.stack}{' ✖' if s.folded else ''}"
+                for i, s in enumerate(eng.seats))
+            text = f"{caption}\n{t(session.lang, 'hand.board_line', board=board, pot=eng.pot)}\n{seats_line}"
+            await self._announce(session, text)
+            for seat in session.seats.values():
+                seat.log_msg, seat.log_text = None, ""  # a fresh log message below this one
+            return
         seats = []
         for i, s in enumerate(eng.seats):
             shown = s.hole if reveal and s.user_id in reveal else None
@@ -512,6 +582,14 @@ class TableManager:
         seat.prompt_msg = await self.notify.send(seat.user_id, self._turn_text(session, seat), self._action_buttons(session, seat))
         await self._update_log(session, t(session.lang, "turn.waiting", name=esc(seat.name), seconds=self.settings.turn_seconds))
         if seat.prompt_msg is None:
+            if session.public:
+                # Unreachable in DM (blocked the bot): fold now and stand up after the hand
+                # instead of making everybody wait for the turn timer twice.
+                log.info("public table %s: seat %s unreachable, folding", session.table_id, seat.seat_id)
+                seat.leaving = seat.away = True
+                session.eng.force_fold(seat.user_id)
+                await self._after_action(session, seat.user_id, Action.FOLD, 0, auto=True, forced=True)
+                return
             await self.notify.send(session.chat_id, t(session.lang, "turn.no_dm", name=esc(seat.name), bot=self.bot_username))
         self._arm_timer(session)
 
@@ -556,6 +634,16 @@ class TableManager:
 
     async def _update_log(self, session: TableSession, footer: str = "") -> None:
         text = "\n".join(session.log_lines[-25:] + ([footer] if footer else []))
+        if session.public:
+            for seat in session.ordered_seats():
+                if seat.log_text == text:
+                    continue  # nothing new for this player: skip the call (Telegram flood limits)
+                buttons = [[(t(seat.lang, "public.btn.report"), f"p:rep:{session.table_id}"),
+                            (t(seat.lang, "public.btn.leave"), "p:leave")]]
+                if not (seat.log_msg and await self.notify.edit(seat.user_id, seat.log_msg, text, buttons)):
+                    seat.log_msg = await self.notify.send(seat.user_id, text, buttons)
+                seat.log_text = text
+            return
         if session.log_msg:
             await self.notify.edit(session.chat_id, session.log_msg, text)
         else:
@@ -705,7 +793,7 @@ class TableManager:
             await self._send_group_table(session, "\n".join(lines), reveal=reveal)
             session.engine = None
         else:
-            await self.notify.send(session.chat_id, "\n".join(lines))
+            await self._announce(session, "\n".join(lines))
 
         for r in result.seats:
             seat = session.seats[r.user_id]
@@ -759,7 +847,7 @@ class TableManager:
         return rows
 
     async def _refresh_lobby(self, session: TableSession) -> None:
-        if session.status == "closed":
+        if session.status == "closed" or session.public:  # the public lobby lives in the bot menu
             return
         text, buttons = self._lobby_text(session), self._lobby_buttons(session)
         if session.lobby_msg and await self.notify.edit(session.chat_id, session.lobby_msg, text, buttons):
@@ -768,7 +856,7 @@ class TableManager:
 
     async def repost_lobby(self, table_id: int) -> None:
         """/table in the group: send the lobby again at the bottom of the chat."""
-        session = self._session_or_error(table_id)
+        session = self._session_or_error(table_id, group_only=True)
         async with session.lock:
             old = session.lobby_msg
             session.lobby_msg = await self.notify.send(session.chat_id, self._lobby_text(session),
