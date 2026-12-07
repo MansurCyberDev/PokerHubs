@@ -28,6 +28,7 @@ from ..i18n import t
 from ..rendering import images
 from ..services.notifier import Buttons
 from ..services.public import PublicTables
+from ..services.rewards import Rewards
 from ..services.tables import TableManager
 from .context import App, Ctx
 from .handlers import menu
@@ -293,6 +294,8 @@ def build_application(settings: Settings) -> Application:
         application.bot_data["app"] = app
         application.bot_data["db"] = db
         public = PublicTables(tables, store, notifier, settings)
+        if settings.referrals or settings.monthly_top:
+            app.rewards = Rewards(store, notifier, settings, manager=tables)
         recovered = await tables.recover()
         if recovered:
             log.warning("recovered %d interrupted table(s) after restart; stacks refunded", len(recovered))
@@ -300,6 +303,8 @@ def build_application(settings: Settings) -> Application:
         if reset:
             log.warning("ended %d public wait(s) left from before the restart", reset)
         public.start()
+        if app.rewards is not None:
+            app.rewards.start()
         try:
             for lang in ("ru", "en"):
                 await application.bot.set_my_commands(
@@ -326,6 +331,8 @@ def build_application(settings: Settings) -> Application:
         if app is not None:
             if app.tables.public is not None:
                 await app.tables.public.stop()
+            if app.rewards is not None:
+                await app.rewards.stop()
             await app.tables.shutdown()
         health: HealthServer | None = application.bot_data.get("health")
         if health is not None:

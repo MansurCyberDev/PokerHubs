@@ -11,6 +11,7 @@ from pokerhubs.bot.context import App, Ctx, RateLimiter, RecordingResponder
 from pokerhubs.bot.health import HealthServer
 from pokerhubs.bot.router import dispatch_callback, dispatch_command, dispatch_private_text
 from pokerhubs.bot.telegram import markup
+from pokerhubs.services.rewards import Rewards
 from tests.conftest import GROUP, settle
 
 ADMIN = 999
@@ -19,7 +20,8 @@ ADMIN = 999
 @pytest_asyncio.fixture
 async def app(store, manager, notifier, settings):
     manager.bot_username = "PokerHubsTestBot"
-    return App(settings=settings, store=store, tables=manager, notifier=notifier, bot_username="PokerHubsTestBot")
+    return App(settings=settings, store=store, tables=manager, notifier=notifier, bot_username="PokerHubsTestBot",
+               rewards=Rewards(store, notifier, settings, manager=manager))
 
 
 def make_ctx(app, uid, chat=None, callback=False, name=None):

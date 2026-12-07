@@ -51,6 +51,12 @@ class Settings:
     public_tables: bool = True
     public_seats: int = 6
     public_queue_seconds: int = 600
+    # Referral links t.me/<bot>?start=ref_<id> and the monthly top (services/rewards.py).
+    referrals: bool = True
+    referral_hands: int = 10
+    monthly_top: bool = True
+    # Months of the monthly top start at local midnight in this UTC offset (Kazakhstan: +5).
+    tz_offset_hours: int = 5
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -88,6 +94,10 @@ class Settings:
             public_tables=env.get("POKER_PUBLIC_TABLES", "1").strip().lower() not in ("0", "false", "no"),
             public_seats=_int(env, "POKER_PUBLIC_SEATS", 6, 2, 9),
             public_queue_seconds=_int(env, "POKER_PUBLIC_QUEUE_TIME", 600, 60, 86400),
+            referrals=env.get("POKER_REFERRALS", "1").strip().lower() not in ("0", "false", "no"),
+            referral_hands=_int(env, "POKER_REFERRAL_HANDS", 10, 1, 1000),
+            monthly_top=env.get("POKER_MONTHLY_TOP", "1").strip().lower() not in ("0", "false", "no"),
+            tz_offset_hours=_int(env, "POKER_TZ_OFFSET", 5, -12, 14),
         )
 
     def is_admin(self, user_id: int) -> bool:

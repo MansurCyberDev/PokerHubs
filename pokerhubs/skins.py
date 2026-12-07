@@ -26,6 +26,9 @@ TABLE_SKINS: dict[str, dict[str, Any]] = {
     "royal": {"name": {"ru": "👑 Королевский", "en": "👑 Royal"}, "price": 1000, "color": "#4a0e4e", "border_style": "gold"},
     "luxury": {"name": {"ru": "💎 Люкс", "en": "💎 Luxury"}, "price": 1500, "color": "#1a1a2e", "border_style": "platinum"},
     "space": {"name": {"ru": "🌌 Космос", "en": "🌌 Space"}, "price": 2000, "color": "#0a0a2e", "border_style": "neon"},
+    # Not sold: only the winner of the monthly top gets it (services/rewards.py).
+    "champion": {"name": {"ru": "🏆 Чемпион", "en": "🏆 Champion"}, "price": 0, "exclusive": True,
+                 "color": "#3a2a06", "border_style": "gold"},
 }
 DEFAULT_TABLE_SKIN = "classic"
 
@@ -36,6 +39,12 @@ GOLD_PACKS: dict[str, dict[str, int]] = {
     "l": {"gold": 2000, "stars": 250},
 }
 BEST_PACK = "m"
+
+
+def is_exclusive(kind: str, skin_id: str) -> bool:
+    """Exclusive items are awarded, never bought; the shop lists them only to their owners."""
+    catalog = CARD_SKINS if kind in ("card", "c") else TABLE_SKINS
+    return bool(catalog.get(skin_id, {}).get("exclusive"))
 
 
 def table_skin_info(skin_id: str) -> dict:

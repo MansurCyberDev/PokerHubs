@@ -134,6 +134,7 @@ class TableManager:
         self.by_user: dict[int, int] = {}
         # Matchmaking service (services/public.py); told when a public seat frees up.
         self.public: Any = None
+        self.rewards: Any = None  # services/rewards.py, set by Rewards when enabled
 
     # ================================================================ lookup
     def session_for_chat(self, chat_id: int) -> TableSession | None:
@@ -769,6 +770,11 @@ class TableManager:
             return
         if not applied:
             log.warning("hand %s was already applied", session.hand_id)
+        elif self.rewards is not None:
+            try:
+                await self.rewards.after_hand([r.user_id for r in result.seats])
+            except Exception:  # a reward problem must never stop the game
+                log.exception("referral settlement failed after hand %s", session.hand_id)
         for r in result.seats:
             session.seats[r.user_id].stack = r.final_stack
         session.engine = None

@@ -17,6 +17,7 @@ from ..config import Settings
 from ..db.store import Store
 from ..i18n import t
 from ..services.notifier import Buttons, Notifier
+from ..services.rewards import Rewards
 from ..services.tables import TableManager
 
 _UINT = re.compile(r"[0-9]{1,15}")
@@ -123,6 +124,8 @@ class App:
     # admin_id -> broadcast text waiting for confirmation
     pending_broadcast: dict[int, str] = field(default_factory=dict)
     limiter: RateLimiter = field(default_factory=RateLimiter)
+    # services/rewards.py: referrals and the monthly top (None = both off)
+    rewards: Rewards | None = None
 
 
 class RecordingResponder:
