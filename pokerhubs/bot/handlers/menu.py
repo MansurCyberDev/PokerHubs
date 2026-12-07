@@ -6,8 +6,8 @@ Menu map (callback data in brackets):
       ▶️ Play [m:play]                      (green, the one main action)
       🌍 Public tables [m:public]           (matchmaking with strangers in DM, handlers/public.py)
       🎁 Bonus [m:bonus]  · 🛒 Shop [m:shop] (bonus is blue while it can be claimed)
-      👤 Profile [m:profile] · 🏆 Top [m:top]
-      ⚙️ Settings [m:settings]
+      👤 Profile [m:profile] · 🏆 Top [m:top]  (top of the month; -> all time [m:topall])
+      ⚙️ Settings [m:settings] · 🤝 Invite [m:invite] (referral link)
 
     Profile  -> 📜 History [m:history]
     Shop     -> 💎 Get gold [m:gold] · 🃏 Cards [s:cat:c] · 🟩 Tables [s:cat:t]
@@ -20,12 +20,14 @@ still sitting in users' chats.
 from __future__ import annotations
 
 import json
+from urllib.parse import quote
 
 from ...core.cards import format_cards, parse_cards
 from ...i18n import LANGS
+from ...services import rewards as rw
 from ...services.tables import esc
-from ...skins import BEST_PACK, CARD_SKINS, GOLD_PACKS, TABLE_SKINS, skin_name
-from ..context import App, Ctx
+from ...skins import BEST_PACK, CARD_SKINS, GOLD_PACKS, TABLE_SKINS, is_exclusive, skin_name
+from ..context import App, Ctx, as_uint
 from . import public
 
 
@@ -36,7 +38,7 @@ def back_row(ctx: Ctx, parent: str = "") -> list:
     return [(ctx.t("btn.menu"), "m:main")]
 
 
-def main_buttons(ctx: Ctx, bonus_ready: bool = False, public: bool = True) -> list:
+def main_buttons(ctx: Ctx, bonus_ready: bool = False, public: bool = True, invite: bool = False) -> list:
     """One coloured main action (+ public tables), the daily bonus (coloured while it waits), then pairs."""
     bonus = (ctx.t("menu.bonus_ready"), "m:bonus", "primary") if bonus_ready else (ctx.t("menu.bonus"), "m:bonus")
     first: list = [(ctx.t("menu.play"), "m:play", "success")]
@@ -46,7 +48,7 @@ def main_buttons(ctx: Ctx, bonus_ready: bool = False, public: bool = True) -> li
         first,
         [bonus, (ctx.t("menu.shop"), "m:shop")],
         [(ctx.t("menu.profile"), "m:profile"), (ctx.t("menu.top"), "m:top")],
-        [(ctx.t("menu.settings"), "m:settings")],
+        [(ctx.t("menu.settings"), "m:settings")] + ([(ctx.t("menu.invite"), "m:invite")] if invite else []),
     ]
 
 
@@ -59,10 +61,18 @@ async def cmd_start(app: App, ctx: Ctx, args: list[str]) -> None:
     if args and args[0] == "public":  # invite link t.me/<bot>?start=public
         await public.show_main(app, ctx)
         return
+    referred = False
+    if args and args[0].startswith("ref_") and app.rewards is not None:  # referral link t.me/<bot>?start=ref_<id>
+        inviter = as_uint(args[0][4:])
+        if inviter is not None:
+            referred = await app.rewards.register(ctx.user_id, inviter, ctx.first_name) == "ok"
     if player is not None and player["games_played"] == 0 and not player.get("last_bonus") \
             and (not args or args[0] != "menu"):
-        await ctx.reply(ctx.t("start.welcome", name=esc(ctx.first_name), chips=player["current_balance"]),
-                        [[("🇷🇺 Русский", "l:ru"), ("🇬🇧 English", "l:en")], [(ctx.t("btn.menu"), "m:main")]])
+        text = ctx.t("start.welcome", name=esc(ctx.first_name), chips=player["current_balance"])
+        if referred:
+            chips, gold = rw.REFERRAL_INVITEE_REWARD
+            text += "\n\n" + ctx.t("ref.welcome", hands=app.settings.referral_hands, chips=chips, gold=gold)
+        await ctx.reply(text, [[("🇷🇺 Русский", "l:ru"), ("🇬🇧 English", "l:en")], [(ctx.t("btn.menu"), "m:main")]])
         return
     await show_main(app, ctx)
 
@@ -80,7 +90,8 @@ async def show_main(app: App, ctx: Ctx) -> None:
         lines += ["", ctx.t("menu.waiting_public")]
     lines += ["", ctx.t("menu.virtual_note")]
     await ctx.show("\n".join(lines), main_buttons(ctx, player is not None and app.store.bonus_ready(player),
-                                                   public=app.settings.public_tables))
+                                                   public=app.settings.public_tables,
+                                                   invite=app.rewards is not None and app.settings.referrals))
 
 
 async def cmd_menu(app: App, ctx: Ctx, args: list[str]) -> None:
@@ -102,11 +113,17 @@ async def show_profile(app: App, ctx: Ctx) -> None:
         return
     played, won = p["games_played"] or 0, p["games_won"] or 0
     rate = f"{100 * won / played:.0f}%" if played else "—"
-    await ctx.show(ctx.t("profile.text", name=esc(p["first_name"] or str(ctx.user_id)), chips=p["current_balance"],
-                         gold=p["gold"], played=played, won=won, rate=rate, winnings=p["total_winnings"] or 0,
-                         biggest=p["biggest_win"] or 0, card=skin_name("card", p["card_skin"], ctx.lang),
-                         table=skin_name("table", p["table_skin"], ctx.lang)),
-                   [[(ctx.t("menu.history"), "m:history")], back_row(ctx)])
+    text = ctx.t("profile.text", name=esc(p["first_name"] or str(ctx.user_id)), chips=p["current_balance"],
+                 gold=p["gold"], played=played, won=won, rate=rate, winnings=p["total_winnings"] or 0,
+                 biggest=p["biggest_win"] or 0, card=skin_name("card", p["card_skin"], ctx.lang),
+                 table=skin_name("table", p["table_skin"], ctx.lang))
+    awards = await app.store.awards_of(ctx.user_id)
+    if awards:
+        marks = " ".join(f"{rw.place_mark(place)}×{n}" for place, n in sorted(awards.items()))
+        text += "\n" + ctx.t("profile.awards", marks=marks)
+        if awards.get(1):
+            text += "\n" + ctx.t("profile.champion")
+    await ctx.show(text, [[(ctx.t("menu.history"), "m:history")], back_row(ctx)])
 
 
 def _history_line(ctx: Ctx, row: dict) -> str:
@@ -131,6 +148,50 @@ async def show_history(app: App, ctx: Ctx) -> None:
 
 
 async def show_top(app: App, ctx: Ctx) -> None:
+    """Top of the current month: live standings, the player's own place, prizes and last month's champion."""
+    if app.rewards is None or not app.settings.monthly_top:
+        await show_top_all(app, ctx)
+        return
+    r = app.rewards
+    key = r.month_key()
+    start, end = r.month_bounds(key)
+    standings = await app.store.month_standings(start, end, rw.MONTHLY_MIN_HANDS)
+    left = int((end - rw.utcnow()).total_seconds())
+    days, rest = divmod(max(0, left), 86400)
+    lines = [ctx.t("top.month_title", month=r.month_label(key)),
+             ctx.t("top.month_left", d=days, h=rest // 3600),
+             ctx.t("top.month_rule", hands=rw.MONTHLY_MIN_HANDS), ""]
+    for i, row in enumerate(standings[:len(rw.MONTHLY_PRIZES)], start=1):
+        lines.append(ctx.t("top.line_month", mark=rw.place_mark(i), name=rw.player_name(row),
+                           score=row["score"], hands=row["hands"]))
+    if not standings:
+        lines.append(ctx.t("top.month_empty"))
+    mine = next((i for i, row in enumerate(standings, start=1) if row["user_id"] == ctx.user_id), None)
+    me = await app.store.month_result_of(ctx.user_id, start, end)
+    lines.append("")
+    if mine:
+        lines.append(ctx.t("top.you_place", place=mine, score=me["score"], hands=me["hands"]))
+    elif me["hands"] < rw.MONTHLY_MIN_HANDS:
+        lines.append(ctx.t("top.you_need", hands=me["hands"], need=rw.MONTHLY_MIN_HANDS))
+    else:
+        lines.append(ctx.t("top.you_minus", score=me["score"], hands=me["hands"]))
+    lines += ["", ctx.t("top.prizes_title"),
+              f"🥇 {r.prize_text(ctx.lang, rw.MONTHLY_PRIZES[0])}",
+              f"🥈 {r.prize_text(ctx.lang, rw.MONTHLY_PRIZES[1])}",
+              f"🥉 {r.prize_text(ctx.lang, rw.MONTHLY_PRIZES[2])}",
+              f"4–{len(rw.MONTHLY_PRIZES)}. {r.prize_text(ctx.lang, rw.MONTHLY_PRIZES[3])}"]
+    last = await app.store.month_awards(r.previous_month(key))
+    if last:
+        lines += ["", ctx.t("top.last_champion", month=r.month_label(r.previous_month(key)),
+                            name=rw.player_name(last[0]), score=last[0]["score"])]
+    rows: list = [[(ctx.t("top.all_time"), "m:topall")]]
+    if app.settings.referrals:
+        rows.append([(ctx.t("menu.invite"), "m:invite")])
+    rows.append(back_row(ctx))
+    await ctx.show("\n".join(lines), rows)
+
+
+async def show_top_all(app: App, ctx: Ctx) -> None:
     rows = await app.store.leaderboard(10)
     lines = [ctx.t("top.title")]
     medals = ["🥇", "🥈", "🥉"]
@@ -140,7 +201,44 @@ async def show_top(app: App, ctx: Ctx) -> None:
                            winnings=r["total_winnings"] or 0, won=r["games_won"] or 0))
     if not rows:
         lines.append(ctx.t("top.empty"))
-    await ctx.show("\n".join(lines), [back_row(ctx)])
+    nav = [back_row(ctx, "top")] if app.rewards is not None and app.settings.monthly_top else [back_row(ctx)]
+    await ctx.show("\n".join(lines), nav)
+
+
+# ------------------------------------------------------------ referrals
+def invite_link(app: App, user_id: int) -> str:
+    return f"https://t.me/{app.bot_username}?start=ref_{user_id}"
+
+
+async def show_invite(app: App, ctx: Ctx) -> None:
+    if app.rewards is None or not app.settings.referrals:
+        await ctx.answer(ctx.t("error.outdated"))
+        await show_main(app, ctx)
+        return
+    link = invite_link(app, ctx.user_id)
+    stats = await app.store.referral_stats(ctx.user_id)
+    my_chips, my_gold = rw.REFERRAL_INVITER_REWARD
+    friend_chips, friend_gold = rw.REFERRAL_INVITEE_REWARD
+    text = "\n".join([
+        ctx.t("ref.title"),
+        ctx.t("ref.how", hands=app.settings.referral_hands, chips=my_chips, gold=my_gold,
+              friend_chips=friend_chips, friend_gold=friend_gold),
+        "",
+        ctx.t("ref.link", link=link),
+        "",
+        ctx.t("ref.stats", invited=stats["invited"], rewarded=stats["rewarded"], pending=stats["pending"]),
+        ctx.t("ref.rules", cap=rw.REFERRAL_MONTHLY_CAP),
+    ])
+    share = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(ctx.t('ref.share_text'), safe='')}"
+    await ctx.show(text, [[(ctx.t("ref.share"), f"url:{share}", "success")], back_row(ctx)])
+
+
+async def cmd_invite(app: App, ctx: Ctx, args: list[str]) -> None:
+    if not ctx.private:
+        await ctx.reply(ctx.t("start.group", bot=app.bot_username),
+                        [[(ctx.t("btn.open_dm"), f"url:https://t.me/{app.bot_username}?start=menu")]])
+        return
+    await show_invite(app, ctx)
 
 
 def _duration(ctx: Ctx, seconds: int) -> str:
@@ -170,6 +268,8 @@ def _catalog_buttons(ctx: Ctx, p: dict, kind: str) -> list:
     owned = _owned(p, kind)
     rows = []
     for item_id, item in catalog.items():
+        if item.get("exclusive") and item_id not in owned:
+            continue  # awards (monthly top) are shown only to their owners
         name = item["name"].get(ctx.lang, item["name"]["ru"])
         if item_id == active:
             label = f"✅ {name}"
@@ -285,6 +385,9 @@ async def on_shop(app: App, ctx: Ctx, parts: list[str]) -> None:
     full_kind = "card" if kind == "c" else "table"
     p = await app.store.get_player(ctx.user_id)
     if p is None:
+        return
+    if is_exclusive(full_kind, item_id) and item_id not in _owned(p, kind):
+        await ctx.answer(ctx.t("shop.exclusive"), alert=True)  # awarded, never sold
         return
     name = skin_name(full_kind, item_id, ctx.lang)
     if item_id in _owned(p, kind):
@@ -446,7 +549,7 @@ SCREENS = {
     "main": show_main, "play": show_play, "profile": show_profile, "history": show_history, "top": show_top,
     "bonus": claim_bonus, "shop": show_shop, "lang": show_language, "rules": show_rules, "help": show_help,
     "support": show_support, "privacy": show_privacy, "settings": show_settings, "gold": show_gold,
-    "public": public.show_main,
+    "public": public.show_main, "topall": show_top_all, "invite": show_invite,
 }
 
 

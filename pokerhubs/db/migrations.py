@@ -335,7 +335,60 @@ async def _v5_public_tables(conn: aiosqlite.Connection) -> None:
     )
 
 
-MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances, _v4_hand_history_seat, _v5_public_tables]
+async def _v6_referrals_and_monthly_top(conn: aiosqlite.Connection) -> None:
+    """Referral links and the monthly leaderboard with automatic prizes.
+
+    Additive only: v5 code ignores the new tables, so the previous release still
+    runs on this file. ``app_meta.monthly_since`` is the first month that pays
+    prizes (the month of this migration), so older months are never paid
+    retroactively.
+    """
+    await _script(conn,
+        """
+        CREATE TABLE IF NOT EXISTS referrals (
+            invitee_id INTEGER PRIMARY KEY REFERENCES players (user_id),
+            inviter_id INTEGER NOT NULL REFERENCES players (user_id),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'rewarded')),
+            inviter_paid INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            rewarded_at TEXT,
+            CHECK (invitee_id != inviter_id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_referrals_inviter ON referrals (inviter_id, status, rewarded_at);
+
+        CREATE TABLE IF NOT EXISTS monthly_payouts (
+            month TEXT PRIMARY KEY,
+            winners INTEGER NOT NULL,
+            paid_at TEXT NOT NULL,
+            announced_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS monthly_awards (
+            month TEXT NOT NULL REFERENCES monthly_payouts (month),
+            place INTEGER NOT NULL CHECK (place >= 1),
+            user_id INTEGER NOT NULL REFERENCES players (user_id),
+            score INTEGER NOT NULL,
+            hands INTEGER NOT NULL,
+            chips INTEGER NOT NULL,
+            gold INTEGER NOT NULL,
+            item TEXT,
+            PRIMARY KEY (month, place),
+            UNIQUE (month, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_awards_user ON monthly_awards (user_id);
+        CREATE INDEX IF NOT EXISTS ix_hand_history_time ON hand_history (timestamp);
+
+        CREATE TABLE IF NOT EXISTS app_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    await conn.execute("INSERT OR IGNORE INTO app_meta (key, value) VALUES ('monthly_since', ?)",
+                       (datetime.now(UTC).strftime("%Y-%m"),))
+
+
+MIGRATIONS: list[Migration] = [_v1_legacy, _v2_beta, _v3_opening_balances, _v4_hand_history_seat, _v5_public_tables,
+                               _v6_referrals_and_monthly_top]
 LATEST_VERSION = len(MIGRATIONS)
 
 

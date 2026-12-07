@@ -66,6 +66,11 @@ def iso(dt: datetime | None = None) -> str:
     return (dt or utcnow()).isoformat(timespec="seconds")
 
 
+def _utc(dt: datetime) -> str:
+    """ISO text in UTC, comparable with the stored timestamps whatever the input zone."""
+    return iso(dt.astimezone(UTC))
+
+
 @dataclass
 class SeatRow:
     id: int
@@ -663,6 +668,208 @@ class Store:
             (table_id,),
         )
 
+    # ============================================================= referrals
+    async def register_referral(self, invitee_id: int, inviter_id: int, now: datetime | None = None,
+                                new_window: timedelta = timedelta(hours=24)) -> str:
+        """Link a player who arrived by ``t.me/<bot>?start=ref_<inviter>``.
+
+        Returns 'ok' | 'self' | 'unknown' | 'already' | 'not_new'. Only a fresh
+        account counts: created within ``new_window`` and never seated at a table.
+        Nobody is paid here; see :meth:`settle_referrals`.
+        """
+        if invitee_id == inviter_id:
+            return "self"
+        now = now or utcnow()
+        async with self.db.tx() as conn:
+            inviter = await (await conn.execute(
+                "SELECT 1 FROM players WHERE user_id = ? AND user_id NOT IN (SELECT user_id FROM banned_users)",
+                (inviter_id,))).fetchone()
+            if inviter is None:
+                return "unknown"
+            if await (await conn.execute("SELECT 1 FROM referrals WHERE invitee_id = ?", (invitee_id,))).fetchone():
+                return "already"
+            row = await (await conn.execute("SELECT created_at FROM players WHERE user_id = ?", (invitee_id,))).fetchone()
+            if row is None or not row[0]:
+                return "not_new"
+            try:
+                created = datetime.fromisoformat(row[0])
+            except ValueError:
+                return "not_new"
+            played = await (await conn.execute("SELECT 1 FROM seats WHERE user_id = ? LIMIT 1", (invitee_id,))).fetchone()
+            if played or now - created > new_window:
+                return "not_new"
+            await conn.execute(
+                "INSERT INTO referrals (invitee_id, inviter_id, status, created_at) VALUES (?, ?, 'pending', ?)",
+                (invitee_id, inviter_id, iso(now)),
+            )
+        return "ok"
+
+    async def settle_referrals(self, user_ids: Iterable[int], hands_needed: int, invitee_reward: tuple[int, int],
+                               inviter_reward: tuple[int, int], monthly_cap: int,
+                               now: datetime | None = None) -> list[dict]:
+        """Pay pending referrals whose invitee has now played ``hands_needed`` hands.
+
+        Rewards are (chips, gold). The invitee is always paid; the inviter only
+        while under ``monthly_cap`` rewarded friends this calendar month (UTC) and
+        not banned. Idempotent: the status flip and unique ledger refs guard it.
+        """
+        now = now or utcnow()
+        month_start = iso(now.replace(day=1, hour=0, minute=0, second=0, microsecond=0))
+        paid: list[dict] = []
+        ids = sorted(set(user_ids))
+        if not ids:
+            return paid
+        marks = ",".join("?" * len(ids))
+        pending = await self.db.fetchall(
+            f"SELECT invitee_id, inviter_id FROM referrals WHERE status = 'pending' AND invitee_id IN ({marks})", ids)
+        for ref in pending:
+            invitee, inviter = int(ref["invitee_id"]), int(ref["inviter_id"])
+            async with self.db.tx() as conn:
+                count = await (await conn.execute(
+                    "SELECT COUNT(*) FROM hand_history WHERE user_id = ? AND hand_id IS NOT NULL", (invitee,)
+                )).fetchone()
+                hands = int(count[0]) if count else 0
+                if hands < hands_needed:
+                    continue
+                cur = await conn.execute(
+                    "UPDATE referrals SET status = 'rewarded', rewarded_at = ? WHERE invitee_id = ? AND status = 'pending'",
+                    (iso(now), invitee),
+                )
+                if cur.rowcount != 1:
+                    continue
+                chips, gold = invitee_reward
+                if chips:
+                    await self._wallet(conn, invitee, chips, "ref_welcome", str(invitee))
+                if gold:
+                    await self._wallet(conn, invitee, gold, "ref_welcome", str(invitee), currency="gold")
+                row = await (await conn.execute(
+                    "SELECT COUNT(*) FROM referrals WHERE inviter_id = ? AND inviter_paid = 1 AND rewarded_at >= ?",
+                    (inviter, month_start))).fetchone()
+                already = int(row[0]) if row else 0
+                banned = await (await conn.execute("SELECT 1 FROM banned_users WHERE user_id = ?", (inviter,))).fetchone()
+                inviter_paid = already < monthly_cap and not banned
+                if inviter_paid:
+                    await conn.execute("UPDATE referrals SET inviter_paid = 1 WHERE invitee_id = ?", (invitee,))
+                    chips, gold = inviter_reward
+                    if chips:
+                        await self._wallet(conn, inviter, chips, "ref_reward", str(invitee))
+                    if gold:
+                        await self._wallet(conn, inviter, gold, "ref_reward", str(invitee), currency="gold")
+            paid.append({"invitee_id": invitee, "inviter_id": inviter, "inviter_paid": inviter_paid})
+        return paid
+
+    async def referral_of(self, invitee_id: int) -> dict | None:
+        return await self.db.fetchone("SELECT * FROM referrals WHERE invitee_id = ?", (invitee_id,))
+
+    async def referral_stats(self, inviter_id: int) -> dict:
+        row = await self.db.fetchone(
+            "SELECT COUNT(*) AS invited, COALESCE(SUM(status = 'rewarded'), 0) AS rewarded,"
+            " COALESCE(SUM(status = 'pending'), 0) AS pending, COALESCE(SUM(inviter_paid), 0) AS paid"
+            " FROM referrals WHERE inviter_id = ?", (inviter_id,))
+        return {k: int(row[k] or 0) for k in ("invited", "rewarded", "pending", "paid")} if row else \
+            {"invited": 0, "rewarded": 0, "pending": 0, "paid": 0}
+
+    async def hands_played(self, user_id: int) -> int:
+        return int(await self.db.scalar(
+            "SELECT COUNT(*) FROM hand_history WHERE user_id = ? AND hand_id IS NOT NULL", (user_id,)) or 0)
+
+    # ========================================================= monthly top
+    async def get_meta(self, key: str) -> str | None:
+        return await self.db.scalar("SELECT value FROM app_meta WHERE key = ?", (key,))
+
+    async def month_standings(self, start: datetime, end: datetime, min_hands: int, limit: int | None = None) -> list[dict]:
+        """Players ranked by net chips won in completed hands in [start, end).
+
+        Only players with at least ``min_hands`` hands and a positive result
+        qualify; banned players never do. Ties: more hands, then earlier signup.
+        """
+        sql = (
+            "SELECT h.user_id, SUM(h.amount) AS score, COUNT(*) AS hands, p.first_name, p.username"
+            " FROM hand_history h JOIN players p ON p.user_id = h.user_id"
+            " WHERE h.hand_id IS NOT NULL AND h.timestamp >= ? AND h.timestamp < ?"
+            " AND h.user_id NOT IN (SELECT user_id FROM banned_users)"
+            " GROUP BY h.user_id HAVING COUNT(*) >= ? AND SUM(h.amount) > 0"
+            " ORDER BY score DESC, hands DESC, h.user_id"
+        )
+        params: list[Any] = [_utc(start), _utc(end), min_hands]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return await self.db.fetchall(sql, params)
+
+    async def month_result_of(self, user_id: int, start: datetime, end: datetime) -> dict:
+        row = await self.db.fetchone(
+            "SELECT COALESCE(SUM(amount), 0) AS score, COUNT(*) AS hands FROM hand_history"
+            " WHERE user_id = ? AND hand_id IS NOT NULL AND timestamp >= ? AND timestamp < ?",
+            (user_id, _utc(start), _utc(end)))
+        return {"score": int(row["score"]), "hands": int(row["hands"])} if row else {"score": 0, "hands": 0}
+
+    async def month_players(self, start: datetime, end: datetime) -> list[int]:
+        rows = await self.db.fetchall(
+            "SELECT DISTINCT user_id FROM hand_history WHERE hand_id IS NOT NULL AND timestamp >= ? AND timestamp < ?",
+            (_utc(start), _utc(end)))
+        return [int(r["user_id"]) for r in rows]
+
+    async def month_paid(self, month: str) -> dict | None:
+        return await self.db.fetchone("SELECT * FROM monthly_payouts WHERE month = ?", (month,))
+
+    async def pay_month(self, month: str, start: datetime, end: datetime, min_hands: int,
+                        prizes: Sequence[dict]) -> list[dict] | None:
+        """Pay the month's prizes once. Returns the awards, or None if already paid.
+
+        ``prizes[i]`` is the prize for place i+1: {"chips", "gold", "item"}; item
+        is an exclusive table skin id or None. Standings, the payout guard row,
+        the awards and every wallet change are written in one transaction.
+        """
+        winners = await self.month_standings(start, end, min_hands, limit=len(prizes))
+        awards: list[dict] = []
+        try:
+            async with self.db.tx() as conn:
+                await conn.execute(
+                    "INSERT INTO monthly_payouts (month, winners, paid_at) VALUES (?, ?, ?)", (month, len(winners), iso()))
+                for place, (row, prize) in enumerate(zip(winners, prizes, strict=False), start=1):
+                    uid = int(row["user_id"])
+                    if prize["chips"]:
+                        await self._wallet(conn, uid, prize["chips"], "monthly_prize", month)
+                    if prize["gold"]:
+                        await self._wallet(conn, uid, prize["gold"], "monthly_prize", month, currency="gold")
+                    if prize.get("item"):
+                        await self._grant_table_skin(conn, uid, prize["item"])
+                    await conn.execute(
+                        "INSERT INTO monthly_awards (month, place, user_id, score, hands, chips, gold, item)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (month, place, uid, row["score"], row["hands"], prize["chips"], prize["gold"], prize.get("item")),
+                    )
+                    awards.append({"place": place, "user_id": uid, "score": int(row["score"]), "hands": int(row["hands"]),
+                                   "first_name": row["first_name"], "username": row["username"], **prize})
+        except sqlite3.IntegrityError:
+            return None
+        return awards
+
+    async def mark_month_announced(self, month: str) -> None:
+        async with self.db.tx() as conn:
+            await conn.execute("UPDATE monthly_payouts SET announced_at = ? WHERE month = ?", (iso(), month))
+
+    async def month_awards(self, month: str) -> list[dict]:
+        return await self.db.fetchall(
+            "SELECT a.*, p.first_name, p.username FROM monthly_awards a JOIN players p ON p.user_id = a.user_id"
+            " WHERE a.month = ? ORDER BY a.place", (month,))
+
+    async def awards_of(self, user_id: int) -> dict[int, int]:
+        """How many times the player finished 1st, 2nd, 3rd... (place -> count)."""
+        rows = await self.db.fetchall(
+            "SELECT place, COUNT(*) AS n FROM monthly_awards WHERE user_id = ? GROUP BY place", (user_id,))
+        return {int(r["place"]): int(r["n"]) for r in rows}
+
+    async def _grant_table_skin(self, conn: aiosqlite.Connection, user_id: int, item_id: str) -> None:
+        """Give (and equip) a table skin that is not sold in the shop."""
+        row = await (await conn.execute("SELECT owned_table_skins FROM players WHERE user_id = ?", (user_id,))).fetchone()
+        owned = json.loads((row[0] if row else None) or '["classic"]')
+        if item_id not in owned:
+            owned.append(item_id)
+        await conn.execute("UPDATE players SET owned_table_skins = ?, table_skin = ? WHERE user_id = ?",
+                           (json.dumps(owned), item_id, user_id))
+
     # ============================================================ moderation
     async def is_banned(self, user_id: int) -> bool:
         return await self.db.scalar("SELECT 1 FROM banned_users WHERE user_id = ?", (user_id,)) is not None
@@ -729,6 +936,8 @@ class Store:
             "public_tables": await q("SELECT COUNT(*) FROM poker_tables WHERE status != 'closed' AND kind = 'public'"),
             "public_waiting": await q("SELECT COUNT(*) FROM public_queue WHERE status = 'waiting'"),
             "reports_open": await q("SELECT COUNT(*) FROM player_reports WHERE status = 'open'"),
+            "referrals_pending": await q("SELECT COUNT(*) FROM referrals WHERE status = 'pending'"),
+            "referrals_rewarded": await q("SELECT COUNT(*) FROM referrals WHERE status = 'rewarded'"),
         }
 
     async def legacy_payments_summary(self) -> dict:

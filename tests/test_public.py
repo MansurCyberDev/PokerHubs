@@ -495,7 +495,7 @@ async def test_migration_v4_to_v5_keeps_data_and_is_idempotent(tmp_path):
     await _v4_database(path)
     db = await Database(path).connect()
     try:
-        assert await db.scalar("PRAGMA user_version") == LATEST_VERSION == 5
+        assert await db.scalar("PRAGMA user_version") == LATEST_VERSION >= 5
         table = await db.fetchone("SELECT * FROM poker_tables WHERE id = 1")
         assert table["kind"] == "group" and table["chat_id"] == -100555 and table["status"] == "lobby"
         assert await db.scalar("SELECT stack FROM seats WHERE user_id = 7 AND status = 'active'") == 400
